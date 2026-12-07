@@ -383,6 +383,190 @@ class AddUserTests(TempDirTest):
             self.assertEqual(key, rec['name'])
 
 
+class DeleteUserTests(TempDirTest):
+
+    def setUp(self):
+        super().setUp()
+        self.write({'Eric': record('Eric', 500, 2, 1), 'Cara': record('Cara'),
+                    'Bob': record('Bob', 42)})
+        self.sb = self.make()
+
+    def test_delete_saves_and_persists(self):
+        self.assertTrue(self.sb.delete_user('Cara'))
+        self.assertEqual(list(self.sb.users), ['Eric', 'Bob'])
+        self.assertEqual(self.disk(), {'Eric': record('Eric', 500, 2, 1),
+                                       'Bob': record('Bob', 42)})
+        self.sb.close()
+        sb = self.make()
+        self.assertEqual(list(sb.users), ['Eric', 'Bob'])
+        self.assertEqual(sb.users['Eric'].wrestlebucks, 500)
+
+    def test_deleted_name_can_be_added_again(self):
+        self.sb.delete_user('Cara')
+        self.sb.add_user('cara')
+        self.assertEqual(self.sb.users['cara'].wrestlebucks, 1000)
+
+    def test_unknown_user_is_refused(self):
+        for bad in ['Nobody', 'eric', ' Eric', '', None]:
+            with self.subTest(name=bad):
+                with mock.patch.object(self.sb, 'save_users_to_file') as save:
+                    with self.assertRaisesRegex(B.SaltyBetError, 'not found'):
+                        self.sb.delete_user(bad)
+                save.assert_not_called()
+        self.assertEqual(len(self.sb.users), 3)
+
+    def test_open_bet_is_refused(self):
+        self.sb.setup_match('One on One', ['A', 'B'])
+        self.sb.place_bet('Bob', 'A', 40)
+        with mock.patch.object(self.sb, 'save_users_to_file') as save:
+            with self.assertRaisesRegex(B.SaltyBetError, 'open bet'):
+                self.sb.delete_user('Bob')
+        save.assert_not_called()
+        self.assertIn('Bob', self.sb.users)
+        self.assertEqual(self.sb.pending_amount('Bob'), 40)
+        # A user without a bet on the same match can still be deleted.
+        self.assertTrue(self.sb.delete_user('Cara'))
+        # Once the match is cancelled, Bob can be deleted.
+        self.sb.cancel_match()
+        self.assertTrue(self.sb.delete_user('Bob'))
+        self.assertNotIn('Bob', self.disk())
+
+    def test_refused_while_saving_is_blocked(self):
+        self.write('{"Eric": ')  # truncated JSON
+        self.sb.close()
+        sb = self.make()
+        self.assertTrue(sb.load_failed)
+        sb.users = {'Eric': B.User('Eric')}  # pretend something is in memory
+        with self.assertRaisesRegex(B.SaltyBetError, 'saving is disabled'):
+            sb.delete_user('Eric')
+        self.assertIn('Eric', sb.users)
+        with open(self.path) as f:
+            self.assertEqual(f.read(), '{"Eric": ')
+
+    def test_can_delete_user_matches_delete_user(self):
+        self.assertIsNone(self.sb.can_delete_user('Cara'))
+        self.assertRegex(self.sb.can_delete_user('Nobody'), 'not found')
+        self.sb.setup_match('One on One', ['A', 'B'])
+        self.sb.place_bet('Bob', 'A', 40)
+        self.assertRegex(self.sb.can_delete_user('Bob'), 'open bet')
+        self.sb.load_failed = True
+        self.assertRegex(self.sb.can_delete_user('Cara'), 'saving is disabled')
+        with self.assertRaisesRegex(B.SaltyBetError, 'saving is disabled'):
+            self.sb.delete_user('Cara')
+
+    def test_save_failure_restores_user(self):
+        with mock.patch.object(B.os, 'replace', side_effect=OSError('ro')):
+            saved = self.sb.delete_user('Cara')
+        self.assertFalse(saved)
+        self.assertIn('ro', self.sb.last_save_error)
+        self.assertEqual(list(self.sb.users), ['Eric', 'Cara', 'Bob'])
+        self.assertIn('Cara', self.disk())
+
+
+class DeleteUserGUITests(TempDirTest):
+    """The Delete User button path, with dialogs patched."""
+
+    def setUp(self):
+        super().setUp()
+        try:
+            import SaltyBetGUI
+        except ImportError as e:  # no tkinter
+            self.skipTest(f"tkinter not available: {e}")
+        self.gui_mod = SaltyBetGUI
+        self.write({'Eric': record('Eric', 500), '007': record('007', 7)})
+        self.sb = self.make()
+
+    def run_delete(self, selected, answer=True):
+        fake = mock.Mock(salty_bet=self.sb)
+        fake.selected_user_name.return_value = selected
+        with mock.patch.object(self.gui_mod, 'messagebox') as mb:
+            mb.askyesno.return_value = answer
+            self.gui_mod.SaltyBetGUI.delete_user_gui(fake)
+        return fake, mb
+
+    def test_confirmed_delete(self):
+        fake, mb = self.run_delete('Eric')
+        text = mb.askyesno.call_args[0][1]
+        self.assertIn("'Eric'", text)
+        self.assertIn('500 WrestleBucks', text)
+        self.assertNotIn('Eric', self.sb.users)
+        self.assertNotIn('Eric', self.disk())
+        fake.update_display.assert_called_once()
+        mb.showinfo.assert_called_once()
+        fake.warn_save_failed.assert_not_called()
+
+    def test_declined_delete_changes_nothing(self):
+        fake, mb = self.run_delete('Eric', answer=False)
+        self.assertIn('Eric', self.sb.users)
+        self.assertIn('Eric', self.disk())
+        fake.update_display.assert_not_called()
+
+    def test_no_selection(self):
+        fake, mb = self.run_delete(None)
+        mb.askyesno.assert_not_called()
+        mb.showerror.assert_called_once()
+
+    def test_open_bet_shows_error(self):
+        self.sb.setup_match('One on One', ['A', 'B'])
+        self.sb.place_bet('Eric', 'A', 10)
+        fake, mb = self.run_delete('Eric')
+        mb.askyesno.assert_not_called()
+        self.assertIn('open bet', mb.showerror.call_args[0][1])
+        self.assertIn('Eric', self.sb.users)
+
+    def test_saving_blocked_shows_error_without_confirm(self):
+        self.sb.close()
+        self.write('{"Eric": ')  # truncated JSON
+        self.sb = self.make()
+        self.assertTrue(self.sb.load_failed)
+        self.sb.users = {'Eric': B.User('Eric')}  # pretend something is shown
+        fake, mb = self.run_delete('Eric')
+        mb.askyesno.assert_not_called()
+        self.assertIn('saving is disabled', mb.showerror.call_args[0][1])
+        self.assertIn('Eric', self.sb.users)
+        with open(self.path) as f:
+            self.assertEqual(f.read(), '{"Eric": ')
+
+    def test_unknown_user_shows_error_without_confirm(self):
+        fake, mb = self.run_delete('Nobody')
+        mb.askyesno.assert_not_called()
+        self.assertIn('not found', mb.showerror.call_args[0][1])
+        fake.update_display.assert_called_once()
+
+    def test_save_failure_warns(self):
+        with mock.patch.object(B.os, 'replace', side_effect=OSError('ro')):
+            fake, mb = self.run_delete('Eric')
+        fake.warn_save_failed.assert_called_once()
+        mb.showinfo.assert_not_called()
+        self.assertIn('Eric', self.sb.users)
+
+    def test_real_window_refreshes_lists(self):
+        """Select a row in the real users list, delete it, check the lists."""
+        self.sb.close()
+        env = {'SALTYBET_DATA_FILE': self.path}
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(self.gui_mod, 'messagebox') as mb:
+            try:
+                gui = self.gui_mod.SaltyBetGUI()
+            except self.gui_mod.tk.TclError as e:  # no display
+                self.skipTest(f"no display: {e}")
+            self.addCleanup(gui.salty_bet.close)
+            self.addCleanup(gui.root.destroy)
+            mb.askyesno.return_value = True
+            # Single selection: only one user can be picked for deletion.
+            self.assertEqual(str(gui.users_tree.cget('selectmode')), 'browse')
+            gui.betting_user_var.set('007')
+            gui.users_tree.selection_set('007')
+            self.assertEqual(gui.selected_user_name(), '007')
+            gui.delete_user_gui()
+        self.assertIn("'007' with 7 WrestleBucks", mb.askyesno.call_args[0][1])
+        self.assertEqual(list(gui.users_tree.get_children()), ['Eric'])
+        self.assertEqual(list(gui.betting_user_combo['values']), ['Eric'])
+        self.assertEqual(gui.betting_user_var.get(), '')
+        self.assertNotIn('007', gui.stats_text.get('1.0', 'end'))
+        self.assertEqual(list(self.disk()), ['Eric'])
+
+
 class LockTests(TempDirTest):
     """B6: a second instance on the same file must not overwrite the first."""
 
