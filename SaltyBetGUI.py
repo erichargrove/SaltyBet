@@ -96,21 +96,30 @@ class SaltyBetGUI:
         sb = self.salty_bet
         if not sb.load_failed:
             return
-        if sb.corrupt_backup:
-            backup_text = f"A copy of the file was saved as:\n{sb.corrupt_backup}"
+        if not sb.corrupt_backup:
+            # Without a copy, "Start over" would let the next save destroy
+            # the only copy of the data, so it is not offered.
+            messagebox.showerror(
+                "Could Not Load User Data",
+                f"The data file could not be loaded:\n{sb.data_file}\n\n"
+                f"{sb.load_error}\n\n"
+                "A backup copy could NOT be made, so saving stays disabled "
+                "for this session.\n\n"
+                "Close SaltyBet, copy the data file above somewhere safe "
+                "(or fix it), move it out of the way, then restart.")
         else:
-            backup_text = "A backup copy could NOT be made."
-        messagebox.showerror(
-            "Could Not Load User Data",
-            f"The data file could not be loaded:\n{sb.data_file}\n\n"
-            f"{sb.load_error}\n\n{backup_text}")
-        if messagebox.askyesno(
-                "Start Over?",
-                "Start with an empty user list and allow saving?\n\n"
-                "Choosing Yes means the next save replaces the data file "
-                "(the copy above is kept). Choosing No keeps the file as it "
-                "is: nothing will be saved this session."):
-            sb.acknowledge_load_failure()
+            messagebox.showerror(
+                "Could Not Load User Data",
+                f"The data file could not be loaded:\n{sb.data_file}\n\n"
+                f"{sb.load_error}\n\n"
+                f"A copy of the file was saved as:\n{sb.corrupt_backup}")
+            if messagebox.askyesno(
+                    "Start Over?",
+                    "Start with an empty user list and allow saving?\n\n"
+                    "Choosing Yes means the next save replaces the data file "
+                    "(the copy above is kept). Choosing No keeps the file as "
+                    "it is: nothing will be saved this session."):
+                sb.acknowledge_load_failure()
         self.update_status_bar()
         self.update_display()
 

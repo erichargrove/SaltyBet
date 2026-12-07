@@ -553,6 +553,60 @@ class DataLocationTests(TempDirTest):
 
 
 
+class LoadFailureDialogTests(TempDirTest):
+    """A load failure with no backup copy must keep saving blocked."""
+
+    def setUp(self):
+        super().setUp()
+        try:
+            import SaltyBetGUI
+        except ImportError as e:  # no tkinter
+            self.skipTest(f"tkinter not available: {e}")
+        self.gui_mod = SaltyBetGUI
+        self.write('{"Eric": ')  # truncated JSON
+
+    def run_dialog(self, sb, answer):
+        fake = mock.Mock(salty_bet=sb)
+        with mock.patch.object(self.gui_mod, 'messagebox') as mb:
+            mb.askyesno.return_value = answer
+            self.gui_mod.SaltyBetGUI.report_load_failure(fake)
+        fake.update_status_bar.assert_called_once()
+        return mb
+
+    def test_no_backup_does_not_offer_start_over(self):
+        with mock.patch.object(B.SaltyBet, '_backup_corrupt_file',
+                               return_value=None):
+            sb = self.make()
+        self.assertTrue(sb.load_failed)
+        self.assertIsNone(sb.corrupt_backup)
+        mb = self.run_dialog(sb, answer=True)
+        mb.askyesno.assert_not_called()
+        text = mb.showerror.call_args[0][1]
+        self.assertIn('could NOT be made', text)
+        self.assertIn('copy the data file', text)
+        self.assertNotIn('copy above is kept', text)
+        self.assertTrue(sb.load_failed)
+        self.assertFalse(sb.save_users_to_file())
+        with open(self.path) as f:
+            self.assertEqual(f.read(), '{"Eric": ')
+
+    def test_with_backup_start_over_is_offered(self):
+        sb = self.make()
+        self.assertIsNotNone(sb.corrupt_backup)
+        mb = self.run_dialog(sb, answer=True)
+        mb.askyesno.assert_called_once()
+        self.assertIn('copy above is kept', mb.askyesno.call_args[0][1])
+        self.assertIn(sb.corrupt_backup, mb.showerror.call_args[0][1])
+        self.assertFalse(sb.load_failed)
+        self.assertTrue(sb.save_users_to_file())
+
+    def test_with_backup_declining_keeps_saving_blocked(self):
+        sb = self.make()
+        self.run_dialog(sb, answer=False)
+        self.assertTrue(sb.load_failed)
+        self.assertFalse(sb.save_users_to_file())
+
+
 class DefaultPathTests(TempDirTest):
 
     def test_platform_defaults(self):
