@@ -31,6 +31,46 @@ class SaltyBetGUI:
         # Update display
         self.update_display()
 
+        # Tell the user if the data file could not be loaded
+        self.report_load_failure()
+
+    def report_load_failure(self):
+        """Warn about an unloadable data file and block saves until confirmed."""
+        sb = self.salty_bet
+        if not sb.load_failed:
+            return
+        if sb.corrupt_backup:
+            backup_text = f"A copy of the file was saved as:\n{sb.corrupt_backup}"
+        else:
+            backup_text = "A backup copy could NOT be made."
+        messagebox.showerror(
+            "Could Not Load User Data",
+            f"The data file could not be loaded:\n{sb.data_file}\n\n"
+            f"{sb.load_error}\n\n{backup_text}")
+        if messagebox.askyesno(
+                "Start Over?",
+                "Start with an empty user list and allow saving?\n\n"
+                "Choosing Yes means the next save replaces the data file "
+                "(the copy above is kept). Choosing No keeps the file as it "
+                "is: nothing will be saved this session."):
+            sb.acknowledge_load_failure()
+        self.update_status_bar()
+        self.update_display()
+
+    def update_status_bar(self):
+        """Show the data file location and whether saving is enabled."""
+        text = f"Data file: {self.salty_bet.get_data_file_location()}"
+        if self.salty_bet.load_failed:
+            text += "   (NOT SAVING: data file could not be loaded)"
+        self.status_label.config(text=text)
+
+    def warn_save_failed(self):
+        """Show why the last save failed."""
+        messagebox.showwarning(
+            "Save Warning",
+            "Could not save user data. Your progress may be lost!\n\n"
+            f"{self.salty_bet.last_save_error}")
+
     def create_main_interface(self):
         """Create the main GUI interface."""
         # Main title
@@ -437,9 +477,7 @@ class SaltyBetGUI:
 
         # Check if save was successful
         if not self.salty_bet.save_users_to_file():
-            messagebox.showwarning(
-                "Save Warning",
-                "Could not save user data. Your progress may be lost!")
+            self.warn_save_failed()
 
     def setup_match_gui(self):
         """Setup a match through the GUI."""
@@ -573,9 +611,7 @@ class SaltyBetGUI:
 
         # Save data
         if not self.salty_bet.save_users_to_file():
-            messagebox.showwarning(
-                "Save Warning",
-                "Could not save user data. Your progress may be lost!")
+            self.warn_save_failed()
 
         # Clear match
         self.salty_bet.current_match = None
