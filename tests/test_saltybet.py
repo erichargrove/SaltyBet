@@ -443,6 +443,17 @@ class DeleteUserTests(TempDirTest):
         with open(self.path) as f:
             self.assertEqual(f.read(), '{"Eric": ')
 
+    def test_can_delete_user_matches_delete_user(self):
+        self.assertIsNone(self.sb.can_delete_user('Cara'))
+        self.assertRegex(self.sb.can_delete_user('Nobody'), 'not found')
+        self.sb.setup_match('One on One', ['A', 'B'])
+        self.sb.place_bet('Bob', 'A', 40)
+        self.assertRegex(self.sb.can_delete_user('Bob'), 'open bet')
+        self.sb.load_failed = True
+        self.assertRegex(self.sb.can_delete_user('Cara'), 'saving is disabled')
+        with self.assertRaisesRegex(B.SaltyBetError, 'saving is disabled'):
+            self.sb.delete_user('Cara')
+
     def test_save_failure_restores_user(self):
         with mock.patch.object(B.os, 'replace', side_effect=OSError('ro')):
             saved = self.sb.delete_user('Cara')
@@ -499,8 +510,28 @@ class DeleteUserGUITests(TempDirTest):
         self.sb.setup_match('One on One', ['A', 'B'])
         self.sb.place_bet('Eric', 'A', 10)
         fake, mb = self.run_delete('Eric')
+        mb.askyesno.assert_not_called()
         self.assertIn('open bet', mb.showerror.call_args[0][1])
         self.assertIn('Eric', self.sb.users)
+
+    def test_saving_blocked_shows_error_without_confirm(self):
+        self.sb.close()
+        self.write('{"Eric": ')  # truncated JSON
+        self.sb = self.make()
+        self.assertTrue(self.sb.load_failed)
+        self.sb.users = {'Eric': B.User('Eric')}  # pretend something is shown
+        fake, mb = self.run_delete('Eric')
+        mb.askyesno.assert_not_called()
+        self.assertIn('saving is disabled', mb.showerror.call_args[0][1])
+        self.assertIn('Eric', self.sb.users)
+        with open(self.path) as f:
+            self.assertEqual(f.read(), '{"Eric": ')
+
+    def test_unknown_user_shows_error_without_confirm(self):
+        fake, mb = self.run_delete('Nobody')
+        mb.askyesno.assert_not_called()
+        self.assertIn('not found', mb.showerror.call_args[0][1])
+        fake.update_display.assert_called_once()
 
     def test_save_failure_warns(self):
         with mock.patch.object(B.os, 'replace', side_effect=OSError('ro')):
@@ -522,6 +553,8 @@ class DeleteUserGUITests(TempDirTest):
             self.addCleanup(gui.salty_bet.close)
             self.addCleanup(gui.root.destroy)
             mb.askyesno.return_value = True
+            # Single selection: only one user can be picked for deletion.
+            self.assertEqual(str(gui.users_tree.cget('selectmode')), 'browse')
             gui.betting_user_var.set('007')
             gui.users_tree.selection_set('007')
             self.assertEqual(gui.selected_user_name(), '007')

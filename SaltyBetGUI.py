@@ -221,6 +221,7 @@ class SaltyBetGUI:
         self.users_tree = ttk.Treeview(users_list_frame,
                                        columns=columns,
                                        show='headings',
+                                       selectmode='browse',
                                        height=10)
 
         for col in columns:
@@ -560,11 +561,15 @@ class SaltyBetGUI:
         if name is None:
             messagebox.showerror("Error", "Select a user to delete first!")
             return
-        user = self.salty_bet.users.get(name)
-        if user is None:
-            messagebox.showerror("Error", f"User '{name}' not found!")
-            self.update_display()
+        # Refuse up front (open bet, saving disabled, gone) rather than
+        # asking "cannot be undone?" and then refusing anyway.
+        reason = self.salty_bet.can_delete_user(name)
+        if reason is not None:
+            messagebox.showerror("Error", reason)
+            if name not in self.salty_bet.users:
+                self.update_display()
             return
+        user = self.salty_bet.users[name]
         if not messagebox.askyesno(
                 "Delete User",
                 f"Delete user '{name}' with {user.wrestlebucks} WrestleBucks "

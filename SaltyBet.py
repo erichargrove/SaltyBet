@@ -459,6 +459,22 @@ class SaltyBet:
         print(f"User '{name}' added with 1000 WrestleBucks!")
         return name, self.save_users_to_file()
 
+    def can_delete_user(self, name):
+        """Why ``name`` can't be deleted right now, or None if it can.
+
+        The single place for the rules delete_user enforces, so the GUI can
+        refuse before asking for confirmation.
+        """
+        if name not in self.users:
+            return f"User '{name}' not found!"
+        if name in self.bets:
+            return (f"User '{name}' has an open bet on the current match. "
+                    "Resolve or cancel the match before deleting them.")
+        if self.load_failed:
+            return ("Users can't be deleted while saving is disabled because "
+                    "the data file could not be loaded.")
+        return None
+
     def delete_user(self, name):
         """Delete the user called exactly ``name`` and save.
 
@@ -471,16 +487,9 @@ class SaltyBet:
         is put back, so memory and the data file stay in agreement, and
         False is returned (see ``last_save_error``).
         """
-        if name not in self.users:
-            raise SaltyBetError(f"User '{name}' not found!")
-        if name in self.bets:
-            raise SaltyBetError(
-                f"User '{name}' has an open bet on the current match. "
-                "Resolve or cancel the match before deleting them.")
-        if self.load_failed:
-            raise SaltyBetError(
-                "Users can't be deleted while saving is disabled because "
-                "the data file could not be loaded.")
+        reason = self.can_delete_user(name)
+        if reason is not None:
+            raise SaltyBetError(reason)
 
         before = self.users
         self.users = {n: u for n, u in before.items() if n != name}
