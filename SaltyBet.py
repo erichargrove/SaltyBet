@@ -32,6 +32,9 @@ MATCH_TYPES = {
     "Eight Way": 8,
 }
 
+# Longest user name accepted.
+MAX_NAME_LENGTH = 30
+
 # Range of the random hand-out a broke user receives.
 BANKRUPTCY_REFILL = (10, 1000)
 
@@ -415,15 +418,28 @@ class SaltyBet:
         return self.data_file
 
     def add_user(self, name):
-        """Add a new user to the system."""
-        if name in self.users:
-            print(f"User '{name}' already exists!")
-            return False
+        """Add a new user with 1000 WrestleBucks and save.
+
+        The name is stripped; it must be non-empty, at most MAX_NAME_LENGTH
+        characters, and differ from every existing name ignoring case.
+        Returns ``(name, saved)``: the stored name and whether the save
+        worked (see ``last_save_error``). Raises SaltyBetError if the name
+        is rejected; nothing is saved then.
+        """
+        name = name.strip() if isinstance(name, str) else ''
+        if not name:
+            raise SaltyBetError("Please enter a user name!")
+        if len(name) > MAX_NAME_LENGTH:
+            raise SaltyBetError(
+                f"User names can be at most {MAX_NAME_LENGTH} characters!")
+        folded = name.casefold()
+        for existing in self.users:
+            if existing.casefold() == folded:
+                raise SaltyBetError(f"User '{existing}' already exists!")
 
         self.users[name] = User(name)
         print(f"User '{name}' added with 1000 WrestleBucks!")
-        self.save_users_to_file()
-        return True
+        return name, self.save_users_to_file()
 
     # ----- matches and bets -------------------------------------------------
 

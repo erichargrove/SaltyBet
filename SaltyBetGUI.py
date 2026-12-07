@@ -4,6 +4,7 @@ Salty Bet GUI - A GUI version of the wrestling betting game using tkinter.
 """
 
 import tkinter as tk
+import traceback
 from tkinter import ttk, messagebox, scrolledtext
 from SaltyBet import (MATCH_TYPES, AlreadyRunningError, SaltyBet,
                       SaltyBetError)
@@ -21,6 +22,9 @@ class SaltyBetGUI:
         self.root.title("Salty Bet - Wrestling Betting Game")
         self.root.geometry("800x600")
         self.root.configure(bg='#2c3e50')
+        # Errors inside button callbacks would otherwise only go to stderr
+        # and the click would silently do nothing.
+        self.root.report_callback_exception = self.report_callback_exception
 
         # Show data file location
         data_location = self.salty_bet.get_data_file_location()
@@ -78,6 +82,14 @@ class SaltyBetGUI:
             f"💰 {name} now has {balance} WrestleBucks."
             for name, amount, balance in refills
         ]
+
+    def report_callback_exception(self, exc_type, exc_value, exc_tb):
+        """Show unexpected errors from Tk callbacks instead of hiding them."""
+        traceback.print_exception(exc_type, exc_value, exc_tb)
+        messagebox.showerror(
+            "Unexpected Error",
+            f"Something went wrong:\n\n{exc_type.__name__}: {exc_value}\n\n"
+            "The details were printed to the console.")
 
     def report_load_failure(self):
         """Warn about an unloadable data file and block saves until confirmed."""
@@ -503,21 +515,17 @@ class SaltyBetGUI:
 
     def add_user_gui(self):
         """Add a new user through the GUI."""
-        name = self.user_name_entry.get().strip()
-        if not name:
-            messagebox.showerror("Error", "Please enter a user name!")
+        try:
+            name, saved = self.salty_bet.add_user(self.user_name_entry.get())
+        except SaltyBetError as e:
+            messagebox.showerror("Error", str(e))
             return
 
-        if self.salty_bet.add_user(name):
-            self.user_name_entry.delete(0, tk.END)
-            self.update_display()
-            messagebox.showinfo("Success",
-                                f"User '{name}' added successfully!")
+        self.user_name_entry.delete(0, tk.END)
+        self.update_display()
+        if saved:
+            messagebox.showinfo("Success", f"User '{name}' added successfully!")
         else:
-            messagebox.showerror("Error", f"User '{name}' already exists!")
-
-        # Check if save was successful
-        if not self.salty_bet.save_users_to_file():
             self.warn_save_failed()
 
     def setup_match_gui(self):
@@ -557,11 +565,12 @@ class SaltyBetGUI:
             messagebox.showerror("Error", "Please fill in all fields!")
             return
 
-        try:
-            amount = int(amount_str)
-        except ValueError:
-            messagebox.showerror("Error", "Please enter a valid number!")
+        # Plain ASCII digits only: int() would also take "1_000" or "١٠".
+        if not (amount_str.isascii() and amount_str.isdigit()):
+            messagebox.showerror("Error",
+                                 "Please enter a whole number, e.g. 100!")
             return
+        amount = int(amount_str)
 
         try:
             self.salty_bet.place_bet(user_name, wrestler, amount)

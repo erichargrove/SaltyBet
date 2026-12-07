@@ -337,6 +337,52 @@ class MatchTests(TempDirTest):
                         <= B.BANKRUPTCY_REFILL[1])
 
 
+class AddUserTests(TempDirTest):
+    """B8, B12."""
+
+    def setUp(self):
+        super().setUp()
+        self.write({'Eric': record('Eric')})
+        self.sb = self.make()
+
+    def test_add_user_saves_once(self):
+        with mock.patch.object(self.sb, 'save_users_to_file',
+                               wraps=self.sb.save_users_to_file) as save:
+            name, saved = self.sb.add_user('  Cara  ')
+        self.assertEqual((name, saved), ('Cara', True))
+        self.assertEqual(save.call_count, 1)
+        self.assertEqual(self.disk()['Cara'], record('Cara'))
+
+    def test_rejected_names_do_not_save(self):
+        for bad in ['', '   ', 'Eric', 'eric', ' ERIC ', 'x' * 31, None]:
+            with self.subTest(name=bad):
+                with mock.patch.object(self.sb, 'save_users_to_file') as save:
+                    with self.assertRaises(B.SaltyBetError):
+                        self.sb.add_user(bad)
+                save.assert_not_called()
+        self.assertEqual(list(self.sb.users), ['Eric'])
+
+    def test_unicode_name_round_trips(self):
+        self.sb.add_user('Zoë 🥊')
+        self.sb.close()
+        sb = self.make()
+        self.assertIn('Zoë 🥊', sb.users)
+
+    def test_save_failure_is_reported(self):
+        with mock.patch.object(B.os, 'replace', side_effect=OSError('ro')):
+            name, saved = self.sb.add_user('Cara')
+        self.assertFalse(saved)
+        self.assertIn('ro', self.sb.last_save_error)
+        self.assertIn('Cara', self.sb.users)
+
+    def test_name_matches_key_after_add(self):
+        # B12: a user named after another's key can't create two records
+        # with the same name any more.
+        self.sb.add_user('Bob')
+        for key, rec in self.disk().items():
+            self.assertEqual(key, rec['name'])
+
+
 class LockTests(TempDirTest):
     """B6: a second instance on the same file must not overwrite the first."""
 
