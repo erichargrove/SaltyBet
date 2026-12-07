@@ -322,6 +322,7 @@ class MatchTests(TempDirTest):
         self.assertEqual(self.bal('Zero'), 50)
 
     def test_refill_on_startup(self):
+        self.sb.close()
         self.write({'Zero': record('Zero', 0), 'Eric': record('Eric')})
         sb = self.make(rng=FixedRng(77))
         self.assertEqual(sb.refill_broke_users(), [('Zero', 77, 77)])
@@ -334,6 +335,115 @@ class MatchTests(TempDirTest):
         (_, amount, _), = sb.refill_broke_users()
         self.assertTrue(B.BANKRUPTCY_REFILL[0] <= amount
                         <= B.BANKRUPTCY_REFILL[1])
+
+
+class LockTests(TempDirTest):
+    """B6: a second instance on the same file must not overwrite the first."""
+
+    def test_second_instance_refused(self):
+        self.write({'Eric': record('Eric')})
+        a = self.make()
+        with self.assertRaises(B.AlreadyRunningError):
+            B.SaltyBet(data_file=self.path)
+        a.close()
+        b = self.make()  # lock released by close()
+        self.assertIn('Eric', b.users)
+
+    def test_lock_released_when_process_dies(self):
+        code = ('import sys, os; sys.path.insert(0, %r); '
+                'sys.dont_write_bytecode = True\n'
+                'import SaltyBet as B\n'
+                'B.SaltyBet(data_file=%r)\n'
+                'os._exit(0)\n' % (ROOT, self.path))
+        subprocess.run([sys.executable, '-c', code], check=True,
+                       stdout=subprocess.DEVNULL)
+        self.make()  # would raise if the dead process still held it
+
+    def test_context_manager(self):
+        with B.SaltyBet(data_file=self.path) as sb:
+            self.assertIsNotNone(sb._lock_file)
+        self.assertIsNone(sb._lock_file)
+        self.make()
+
+
+class DataLocationTests(TempDirTest):
+    """B7: one fixed location, existing data is read before starting fresh."""
+
+    def setUp(self):
+        super().setUp()
+        self.target = os.path.join(self.dir, 'data', 'saltybet',
+                                   'saltybet_users.json')
+        self.legacy = os.path.join(self.dir, 'old', 'saltybet_users.json')
+        os.makedirs(os.path.dirname(self.legacy))
+        p1 = mock.patch.object(B, 'default_data_file',
+                               return_value=self.target)
+        p2 = mock.patch.object(B, 'legacy_data_files', return_value=[
+            B.Path(self.dir, 'missing.json'), B.Path(self.legacy)])
+        p1.start()
+        p2.start()
+        self.addCleanup(p1.stop)
+        self.addCleanup(p2.stop)
+
+    def open_default(self):
+        sb = B.SaltyBet()
+        self.addCleanup(sb.close)
+        return sb
+
+    def test_legacy_file_is_copied_on_first_start(self):
+        with open(self.legacy, 'w') as f:
+            json.dump({'Eric': record('Eric', 1310)}, f)
+        sb = self.open_default()
+        self.assertEqual(sb.data_file, self.target)
+        self.assertEqual(sb.migrated_from, self.legacy)
+        self.assertEqual(sb.users['Eric'].wrestlebucks, 1310)
+        self.assertTrue(os.path.exists(self.legacy))  # left in place
+
+    def test_existing_target_wins_over_legacy(self):
+        os.makedirs(os.path.dirname(self.target))
+        with open(self.target, 'w') as f:
+            json.dump({'Adam': record('Adam')}, f)
+        with open(self.legacy, 'w') as f:
+            json.dump({'Eric': record('Eric')}, f)
+        sb = self.open_default()
+        self.assertIsNone(sb.migrated_from)
+        self.assertEqual(list(sb.users), ['Adam'])
+
+    def test_fresh_start_without_any_file(self):
+        sb = self.open_default()
+        self.assertEqual(sb.users, {})
+        self.assertEqual(sb.data_file, self.target)
+
+    def test_unwritable_target_falls_back_to_legacy_file(self):
+        with open(self.legacy, 'w') as f:
+            json.dump({'Eric': record('Eric')}, f)
+        with mock.patch.object(B.shutil, 'copy2', side_effect=PermissionError):
+            sb = self.open_default()
+        self.assertEqual(sb.data_file, self.legacy)
+        self.assertIn('Eric', sb.users)
+
+    def test_no_test_write_files(self):
+        before = set(os.listdir(ROOT))
+        self.open_default()
+        self.assertEqual(set(os.listdir(ROOT)) - before, set())
+
+
+
+class DefaultPathTests(TempDirTest):
+
+    def test_platform_defaults(self):
+        env = {k: v for k, v in os.environ.items()
+               if k not in ('SALTYBET_DATA_FILE', 'XDG_DATA_HOME')}
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(B.sys, 'platform', 'linux'):
+            self.assertEqual(
+                B.default_data_file(),
+                os.path.join(os.path.expanduser('~'), '.local', 'share',
+                             'saltybet', 'saltybet_users.json'))
+            os.environ['XDG_DATA_HOME'] = self.dir
+            self.assertEqual(B.default_data_file(), os.path.join(
+                self.dir, 'saltybet', 'saltybet_users.json'))
+            os.environ['SALTYBET_DATA_FILE'] = self.path
+            self.assertEqual(B.default_data_file(), self.path)
 
 
 if __name__ == '__main__':

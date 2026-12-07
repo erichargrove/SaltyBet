@@ -8,8 +8,17 @@ import json
 import os
 import random
 import shutil
+import sys
 import time
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+    import msvcrt
+
+DATA_FILE_NAME = "saltybet_users.json"
 
 
 # Number of wrestlers/teams in each match type.
@@ -29,6 +38,43 @@ BANKRUPTCY_REFILL = (10, 1000)
 
 class SaltyBetError(Exception):
     """A user action was rejected; the message is meant for the user."""
+
+
+class AlreadyRunningError(SaltyBetError):
+    """Another SaltyBet instance is already using the same data file."""
+
+
+def default_data_file():
+    """The one place user data lives, unless SALTYBET_DATA_FILE overrides it.
+
+    - Windows: %APPDATA%\\SaltyBet\\saltybet_users.json
+    - macOS:   ~/Library/Application Support/SaltyBet/saltybet_users.json
+    - others:  $XDG_DATA_HOME/saltybet/saltybet_users.json
+               (default ~/.local/share/saltybet/saltybet_users.json)
+    """
+    override = os.environ.get("SALTYBET_DATA_FILE")
+    if override:
+        return str(Path(override).expanduser())
+    if sys.platform == "win32":
+        base = Path(os.environ.get("APPDATA") or Path.home() / "AppData" / "Roaming")
+        directory = base / "SaltyBet"
+    elif sys.platform == "darwin":
+        directory = Path.home() / "Library" / "Application Support" / "SaltyBet"
+    else:
+        base = os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share"
+        directory = Path(base) / "saltybet"
+    return str(directory / DATA_FILE_NAME)
+
+
+def legacy_data_files():
+    """Where older versions may have written the data file, most likely first."""
+    script_dir = Path(__file__).resolve().parent
+    return [
+        script_dir / DATA_FILE_NAME,
+        Path.cwd() / DATA_FILE_NAME,
+        Path.home() / DATA_FILE_NAME,
+        script_dir / "temp_saltybet_users.json",
+    ]
 
 
 class DataFileError(Exception):
@@ -123,7 +169,7 @@ class User:
 class SaltyBet:
     """Main Salty Bet application."""
 
-    def __init__(self, data_file=None, rng=None):
+    def __init__(self, data_file=None, rng=None, lock=True):
         self.users = {}
         # Open bets are kept only in memory and no money moves until the
         # match is resolved, so a save during a match (or closing the app)
@@ -139,44 +185,95 @@ class SaltyBet:
         self.corrupt_backup = None
         self.last_save_error = None
 
-        # Set up data file path with proper permissions handling
-        if data_file is None:
-            self.data_file = self._get_safe_data_file_path()
-        else:
-            self.data_file = data_file
+        # Path an older data file was copied from on first start, if any.
+        self.migrated_from = None
+        self._lock_file = None
 
+        if data_file is None:
+            self.data_file = default_data_file()
+            self._migrate_legacy_file()
+        else:
+            self.data_file = str(data_file)
+
+        if lock:
+            self._acquire_lock()
         self.load_users_from_file()
 
-    def _get_safe_data_file_path(self):
-        """Get a safe path for the data file with proper permissions."""
-        # Get the directory where the script is located
-        script_dir = Path(__file__).parent
+    def _migrate_legacy_file(self):
+        """On first start, copy data written by an older version.
 
-        # Try multiple locations in order of preference
-        possible_paths = [
-            # 1. Script directory (project root when run from File Explorer)
-            script_dir / "saltybet_users.json",
-            # 2. Current working directory (when run from terminal/Cursor)
-            Path.cwd() / "saltybet_users.json",
-            # 3. User's home directory (fallback)
-            Path.home() / "saltybet_users.json",
-            # 4. Temp file in script directory (last resort)
-            script_dir / "temp_saltybet_users.json"
-        ]
-
-        for path in possible_paths:
-            try:
-                # Test if we can write to this location
-                test_file = path.parent / f".test_write_{path.name}"
-                with open(test_file, 'w') as f:
-                    f.write("test")
-                os.remove(test_file)  # Clean up test file
-                return str(path)
-            except (PermissionError, OSError):
+        Older versions picked the first *writable* directory, so the data
+        could be in the script dir, the cwd or the home dir. If the fixed
+        location has no data yet, copy the first existing old file there
+        (the old file is left in place). If the copy fails, keep using the
+        old file rather than silently starting fresh.
+        """
+        if os.path.exists(self.data_file):
+            return
+        for old in legacy_data_files():
+            if not old.is_file():
                 continue
+            try:
+                Path(self.data_file).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(old, self.data_file)
+            except OSError as e:
+                print(f"Could not copy {old} to {self.data_file}: {e}. "
+                      f"Using {old} directly.")
+                self.data_file = str(old)
+                return
+            self.migrated_from = str(old)
+            print(f"Copied existing user data from {old} to {self.data_file}")
+            return
 
-        # If all else fails, use script directory (will show error later)
-        return str(script_dir / "saltybet_users.json")
+    def _acquire_lock(self):
+        """Hold an exclusive lock on <data_file>.lock for this session.
+
+        Two running instances would each overwrite the other's changes, so
+        a second instance on the same data file is refused. The OS drops the
+        lock when the process exits, even after a crash.
+        """
+        lock_path = f"{self.data_file}.lock"
+        try:
+            Path(lock_path).parent.mkdir(parents=True, exist_ok=True)
+            f = open(lock_path, 'a+')
+        except OSError as e:
+            # Can't even create the lock file (read-only location). Saving
+            # will fail too and say so; reading still works.
+            print(f"Could not create lock file {lock_path}: {e}")
+            return
+        try:
+            if fcntl:
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            else:
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            f.close()
+            raise AlreadyRunningError(
+                f"SaltyBet is already running with the data file "
+                f"{self.data_file}. Close the other window first.") from None
+        self._lock_file = f
+
+    def close(self):
+        """Release the data file lock. Safe to call more than once."""
+        f, self._lock_file = self._lock_file, None
+        if f is None:
+            return
+        try:
+            if fcntl:
+                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+            else:
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+        f.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
 
     def save_users_to_file(self):
         """Save all users to the data file atomically.

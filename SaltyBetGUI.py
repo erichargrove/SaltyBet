@@ -5,20 +5,22 @@ Salty Bet GUI - A GUI version of the wrestling betting game using tkinter.
 
 import tkinter as tk
 from tkinter import ttk, messagebox, scrolledtext
-from SaltyBet import MATCH_TYPES, SaltyBet, SaltyBetError
+from SaltyBet import (MATCH_TYPES, AlreadyRunningError, SaltyBet,
+                      SaltyBetError)
 
 
 class SaltyBetGUI:
     """GUI version of Salty Bet application."""
 
     def __init__(self):
+        # Initialize the backend first: it raises AlreadyRunningError if
+        # another window is using the same data file.
+        self.salty_bet = SaltyBet()
+
         self.root = tk.Tk()
         self.root.title("Salty Bet - Wrestling Betting Game")
         self.root.geometry("800x600")
         self.root.configure(bg='#2c3e50')
-
-        # Initialize the backend
-        self.salty_bet = SaltyBet()
 
         # Show data file location
         data_location = self.salty_bet.get_data_file_location()
@@ -29,6 +31,14 @@ class SaltyBetGUI:
 
         # Update display
         self.update_display()
+
+        if self.salty_bet.migrated_from:
+            messagebox.showinfo(
+                "User Data Moved",
+                "Your user data was copied from\n"
+                f"{self.salty_bet.migrated_from}\nto\n"
+                f"{self.salty_bet.data_file}\n\n"
+                "From now on it is saved there. The old file was left as is.")
 
         # Tell the user if the data file could not be loaded
         self.report_load_failure()
@@ -57,6 +67,7 @@ class SaltyBetGUI:
                 "yet, so nobody loses anything.\n\nClose anyway?"):
             return
         self.salty_bet.cancel_match()
+        self.salty_bet.close()
         self.root.destroy()
 
     @staticmethod
@@ -730,6 +741,18 @@ class SaltyBetGUI:
         self.root.mainloop()
 
 
-if __name__ == "__main__":
-    app = SaltyBetGUI()
+def main():
+    try:
+        app = SaltyBetGUI()
+    except AlreadyRunningError as e:
+        root = tk.Tk()
+        root.withdraw()
+        messagebox.showerror("Salty Bet Is Already Running", str(e))
+        root.destroy()
+        return 1
     app.run()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
