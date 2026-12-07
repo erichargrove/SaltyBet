@@ -4,7 +4,7 @@ A simple Python program for betting on fake wrestling/sports matches, with a tki
 
 ## Features
 
-- **User Management**: Add users with starting WrestleBucks
+- **User Management**: Add users with starting WrestleBucks; delete a user by selecting them in the Users tab and clicking **Delete Selected User** (you are asked to confirm, and the deletion is saved immediately). A user with an open bet on the current match can't be deleted until the match is resolved or cancelled
 - **Match Setup**: Support for various match types (One on One, Triple Threat, Fatal 4 Way, etc.)
 - **Betting System**: Place bets on wrestlers with automatic payout calculation. Stakes are settled when the match is resolved; a match can be cancelled (no contest) to call off every bet
 - **Statistics Tracking**: Win/loss records and WrestleBucks balance for each user

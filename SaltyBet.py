@@ -459,6 +459,37 @@ class SaltyBet:
         print(f"User '{name}' added with 1000 WrestleBucks!")
         return name, self.save_users_to_file()
 
+    def delete_user(self, name):
+        """Delete the user called exactly ``name`` and save.
+
+        Refused (SaltyBetError, nothing changes) if the user does not exist,
+        has an open bet on the current match (cancel or resolve the match
+        first), or saving is blocked because the data file could not be
+        loaded.
+
+        Returns True if the deletion was saved. If the save fails the user
+        is put back, so memory and the data file stay in agreement, and
+        False is returned (see ``last_save_error``).
+        """
+        if name not in self.users:
+            raise SaltyBetError(f"User '{name}' not found!")
+        if name in self.bets:
+            raise SaltyBetError(
+                f"User '{name}' has an open bet on the current match. "
+                "Resolve or cancel the match before deleting them.")
+        if self.load_failed:
+            raise SaltyBetError(
+                "Users can't be deleted while saving is disabled because "
+                "the data file could not be loaded.")
+
+        before = self.users
+        self.users = {n: u for n, u in before.items() if n != name}
+        if not self.save_users_to_file():
+            self.users = before
+            return False
+        print(f"User '{name}' deleted.")
+        return True
+
     # ----- matches and bets -------------------------------------------------
 
     def setup_match(self, match_type, wrestlers):

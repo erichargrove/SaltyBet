@@ -233,6 +233,14 @@ class SaltyBetGUI:
                                         command=self.users_tree.yview)
         self.users_tree.configure(yscrollcommand=users_scrollbar.set)
 
+        delete_user_btn = tk.Button(users_list_frame,
+                                    text="Delete Selected User",
+                                    command=self.delete_user_gui,
+                                    bg='#c0392b',
+                                    fg='white',
+                                    font=('Arial', 9, 'bold'))
+        delete_user_btn.pack(side='bottom', anchor='e', padx=5, pady=5)
+
         self.users_tree.pack(side='left', fill='both', expand=True)
         users_scrollbar.pack(side='right', fill='y')
 
@@ -537,6 +545,45 @@ class SaltyBetGUI:
         else:
             self.warn_save_failed()
 
+    def selected_user_name(self):
+        """Name of the user selected in the users list, or None."""
+        selection = self.users_tree.selection()
+        if not selection:
+            return None
+        # Each row's iid is the exact user name (see update_users_display);
+        # the displayed values may be converted by tk (e.g. '007' -> 7).
+        return selection[0]
+
+    def delete_user_gui(self):
+        """Delete the selected user after asking for confirmation."""
+        name = self.selected_user_name()
+        if name is None:
+            messagebox.showerror("Error", "Select a user to delete first!")
+            return
+        user = self.salty_bet.users.get(name)
+        if user is None:
+            messagebox.showerror("Error", f"User '{name}' not found!")
+            self.update_display()
+            return
+        if not messagebox.askyesno(
+                "Delete User",
+                f"Delete user '{name}' with {user.wrestlebucks} WrestleBucks "
+                f"({user.wins} wins, {user.losses} losses)?\n\n"
+                "This cannot be undone.",
+                icon='warning'):
+            return
+        try:
+            saved = self.salty_bet.delete_user(name)
+        except SaltyBetError as e:
+            messagebox.showerror("Error", str(e))
+            return
+
+        self.update_display()
+        if saved:
+            messagebox.showinfo("Success", f"User '{name}' deleted.")
+        else:
+            self.warn_save_failed()
+
     def setup_match_gui(self):
         """Setup a match through the GUI."""
         wrestlers = [entry.get() for entry in self.wrestler_entries]
@@ -697,12 +744,17 @@ class SaltyBetGUI:
             self.users_tree.insert(
                 '',
                 'end',
+                iid=user_name,
                 values=(stats['name'], stats['wrestlebucks'], stats['wins'],
                         stats['losses'], f"{stats['win_rate']:.1f}%"))
 
         # Update betting user combo
         user_names = list(self.salty_bet.users.keys())
         self.betting_user_combo['values'] = user_names
+        # Clear the selection if that user was deleted
+        if self.betting_user_var.get() not in self.salty_bet.users:
+            self.betting_user_var.set("")
+            self.betting_user_combo.set("")
 
     def update_betting_display(self):
         """Update the betting display."""
