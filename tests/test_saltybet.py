@@ -467,6 +467,85 @@ class DataLocationTests(TempDirTest):
         self.assertEqual(sb.data_file, self.legacy)
         self.assertIn('Eric', sb.users)
 
+    def write_legacy(self, users):
+        with open(self.legacy, 'w') as f:
+            json.dump(users, f)
+        with open(self.legacy, 'rb') as f:
+            return f.read()
+
+    def assert_legacy_intact(self, content):
+        with open(self.legacy, 'rb') as f:
+            self.assertEqual(f.read(), content)
+
+    def test_partial_target_with_legacy_present_is_not_migrated(self):
+        # A half-written target from before this fix (or any corrupt target)
+        # counts as existing data: migration is skipped, the load fails,
+        # a .corrupt copy is kept and saving is blocked. The legacy file is
+        # left alone, so the user can still recover from it by hand.
+        legacy = self.write_legacy({'Eric': record('Eric', 1310)})
+        os.makedirs(os.path.dirname(self.target))
+        with open(self.target, 'wb') as f:
+            f.write(legacy[:len(legacy) // 2])
+        sb = self.open_default()
+        self.assertIsNone(sb.migrated_from)
+        self.assertEqual(sb.data_file, self.target)
+        self.assertTrue(sb.load_failed)
+        self.assertIsNotNone(sb.corrupt_backup)
+        self.assertFalse(sb.save_users_to_file())
+        self.assert_legacy_intact(legacy)
+
+    def test_interrupted_copy_leaves_no_partial_target_and_retries(self):
+        legacy = self.write_legacy({'Eric': record('Eric', 1310)})
+        real_copy2 = shutil.copy2
+
+        def partial_copy_then_die(src, dst, *a, **kw):
+            with open(src, 'rb') as fi, open(dst, 'wb') as fo:
+                fo.write(fi.read()[:10])
+            raise KeyboardInterrupt  # stand-in for the process being killed
+
+        with mock.patch.object(B.shutil, 'copy2',
+                               side_effect=partial_copy_then_die):
+            with self.assertRaises(KeyboardInterrupt):
+                B.SaltyBet()
+        self.assertFalse(os.path.exists(self.target))
+        self.assertFalse(os.path.exists(self.target + '.tmp'))
+        self.assert_legacy_intact(legacy)
+
+        # The next start retries the migration and gets the full file.
+        self.assertIs(B.shutil.copy2, real_copy2)
+        sb = self.open_default()
+        self.assertEqual(sb.migrated_from, self.legacy)
+        self.assertEqual(sb.data_file, self.target)
+        self.assertEqual(sb.users['Eric'].wrestlebucks, 1310)
+        self.assertFalse(os.path.exists(self.target + '.tmp'))
+
+    def test_failed_replace_falls_back_and_retries_next_start(self):
+        legacy = self.write_legacy({'Eric': record('Eric', 1310)})
+        with mock.patch.object(B.os, 'replace',
+                               side_effect=OSError('disk gone')):
+            sb = B.SaltyBet(lock=False)
+        self.assertEqual(sb.data_file, self.legacy)  # old fallback kept
+        self.assertIn('Eric', sb.users)
+        self.assertFalse(os.path.exists(self.target))
+        self.assertFalse(os.path.exists(self.target + '.tmp'))
+        self.assert_legacy_intact(legacy)
+
+        sb = self.open_default()
+        self.assertEqual(sb.migrated_from, self.legacy)
+        self.assertEqual(sb.data_file, self.target)
+
+    def test_stale_tmp_from_a_killed_copy_is_replaced(self):
+        # A hard kill (no cleanup) can leave <target>.tmp behind; it is
+        # never read and the next start copies over it.
+        legacy = self.write_legacy({'Eric': record('Eric', 1310)})
+        os.makedirs(os.path.dirname(self.target))
+        with open(self.target + '.tmp', 'wb') as f:
+            f.write(legacy[:10])
+        sb = self.open_default()
+        self.assertEqual(sb.migrated_from, self.legacy)
+        self.assertEqual(sb.users['Eric'].wrestlebucks, 1310)
+        self.assertFalse(os.path.exists(self.target + '.tmp'))
+
     def test_no_test_write_files(self):
         before = set(os.listdir(ROOT))
         self.open_default()

@@ -210,16 +210,34 @@ class SaltyBet:
         location has no data yet, copy the first existing old file there
         (the old file is left in place). If the copy fails, keep using the
         old file rather than silently starting fresh.
+
+        The copy goes to ``<data_file>.tmp``, is fsynced and only then moved
+        onto the data file with os.replace, so an interrupted copy never
+        leaves a partial data file (which would make the exists() check
+        skip migration on every later start).
         """
         if os.path.exists(self.data_file):
             return
+        data_path = Path(self.data_file)
+        tmp_path = data_path.with_name(data_path.name + '.tmp')
         for old in legacy_data_files():
             if not old.is_file():
                 continue
             try:
-                Path(self.data_file).parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(old, self.data_file)
-            except OSError as e:
+                data_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(old, tmp_path)
+                with open(tmp_path, 'r+b') as f:
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp_path, data_path)
+                self._fsync_dir(data_path.parent)
+            except BaseException as e:
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+                if not isinstance(e, Exception):
+                    raise  # KeyboardInterrupt etc.: retried on next start.
                 print(f"Could not copy {old} to {self.data_file}: {e}. "
                       f"Using {old} directly.")
                 self.data_file = str(old)
