@@ -181,5 +181,160 @@ class LoadAndSaveTests(TempDirTest):
         self.assertIn('Eric', data)
 
 
+class FixedRng:
+    """Stand-in for random.Random that always hands out the same amount."""
+
+    def __init__(self, value=50):
+        self.value = value
+
+    def randint(self, a, b):
+        return self.value
+
+
+class MatchTests(TempDirTest):
+    """B2, B3, B4, B13, B14."""
+
+    def setUp(self):
+        super().setUp()
+        self.write({'Eric': record('Eric'), 'Adam': record('Adam')})
+        self.sb = self.make(rng=FixedRng())
+
+    def bal(self, name):
+        return self.sb.users[name].wrestlebucks
+
+    def test_bet_does_not_move_money_until_resolve(self):
+        self.sb.setup_match('One on One', ['A', 'B'])
+        self.sb.place_bet('Eric', 'A', 400)
+        self.assertEqual(self.bal('Eric'), 1000)
+        self.assertEqual(self.sb.pending_amount('Eric'), 400)
+
+    def test_save_mid_match_then_close_loses_nothing(self):
+        # B3: a save during the match used to write the deducted balance.
+        self.sb.setup_match('One on One', ['A', 'B'])
+        self.sb.place_bet('Eric', 'A', 1000)
+        self.assertTrue(self.sb.save_users_to_file())
+        self.assertEqual(self.disk()['Eric']['wrestlebucks'], 1000)
+
+    def test_setup_refused_while_bets_open(self):
+        # B2: re-running setup used to throw the stakes away.
+        self.sb.setup_match('One on One', ['A', 'B'])
+        self.sb.place_bet('Eric', 'A', 400)
+        with self.assertRaises(B.SaltyBetError):
+            self.sb.setup_match('One on One', ['C', 'D'])
+        self.assertEqual(self.sb.current_match['wrestlers'], ['A', 'B'])
+        self.assertIn('Eric', self.sb.bets)
+
+    def test_setup_allowed_to_replace_match_without_bets(self):
+        self.sb.setup_match('One on One', ['A', 'B'])
+        self.sb.setup_match('One on One', ['C', 'D'])
+        self.assertEqual(self.sb.current_match['wrestlers'], ['C', 'D'])
+
+    def test_cancel_match_refunds_everything(self):
+        self.sb.setup_match('One on One', ['A', 'B'])
+        self.sb.place_bet('Eric', 'A', 400)
+        cancelled = self.sb.cancel_match()
+        self.assertEqual(list(cancelled), ['Eric'])
+        self.assertIsNone(self.sb.current_match)
+        self.assertEqual(self.sb.bets, {})
+        self.assertEqual(self.bal('Eric'), 1000)
+        self.sb.setup_match('One on One', ['C', 'D'])
+
+    def test_setup_validation(self):
+        bad = [('One on One', ['A']), ('One on One', ['A', ' ']),
+               ('One on One', ['Ace', 'ace']), ('Nine Way', ['A', 'B'])]
+        for match_type, wrestlers in bad:
+            with self.subTest(wrestlers=wrestlers):
+                with self.assertRaises(B.SaltyBetError):
+                    self.sb.setup_match(match_type, wrestlers)
+        m = self.sb.setup_match('Triple Threat', [' A ', 'B', 'C'])
+        self.assertEqual(m['wrestlers'], ['A', 'B', 'C'])
+
+    def test_place_bet_validation(self):
+        with self.assertRaises(B.SaltyBetError):
+            self.sb.place_bet('Eric', 'A', 10)  # no match
+        self.sb.setup_match('One on One', ['A', 'B'])
+        for user, wrestler, amount in [
+                ('Nobody', 'A', 10), ('Eric', 'Z', 10), ('Eric', 'A', 0),
+                ('Eric', 'A', -5), ('Eric', 'A', 1001), ('Eric', 'A', 10.5),
+                ('Eric', 'A', '10'), ('Eric', 'A', True)]:
+            with self.subTest(amount=amount, user=user, wrestler=wrestler):
+                with self.assertRaises(B.SaltyBetError):
+                    self.sb.place_bet(user, wrestler, amount)
+        self.sb.place_bet('Eric', 'A', 1000)  # all-in is allowed
+        with self.assertRaises(B.SaltyBetError):
+            self.sb.place_bet('Eric', 'B', 1)  # one bet per match
+
+    def test_resolve_pays_double_and_saves(self):
+        self.sb.setup_match('Eight Way', list('ABCDEFGH'))
+        self.sb.place_bet('Eric', 'A', 100)
+        self.sb.place_bet('Adam', 'B', 100)
+        out = self.sb.resolve_match('A')
+        self.assertTrue(out['saved'])
+        eric, adam = out['results']
+        self.assertEqual((eric['won'], eric['payout'], eric['net']),
+                         (True, 200, 100))
+        self.assertEqual((adam['won'], adam['payout'], adam['net']),
+                         (False, 0, -100))
+        self.assertEqual(self.bal('Eric'), 1100)
+        self.assertEqual(self.bal('Adam'), 900)
+        disk = self.disk()
+        self.assertEqual(disk['Eric'], record('Eric', 1100, 1, 0))
+        self.assertEqual(disk['Adam'], record('Adam', 900, 0, 1))
+        self.assertIsNone(self.sb.current_match)
+        self.assertEqual(self.sb.bets, {})
+
+    def test_resolve_errors_and_double_resolve(self):
+        with self.assertRaises(B.SaltyBetError):
+            self.sb.resolve_match('A')
+        self.sb.setup_match('One on One', ['A', 'B'])
+        with self.assertRaises(B.SaltyBetError):
+            self.sb.resolve_match('Z')
+        self.sb.place_bet('Eric', 'A', 100)
+        self.sb.resolve_match('A')
+        with self.assertRaises(B.SaltyBetError):
+            self.sb.resolve_match('A')
+        self.assertEqual(self.bal('Eric'), 1100)
+
+    def test_resolve_with_no_bets_closes_match(self):
+        self.sb.setup_match('One on One', ['A', 'B'])
+        out = self.sb.resolve_match('A')
+        self.assertEqual(out['results'], [])
+        self.assertIsNone(self.sb.current_match)
+
+    def test_all_in_loser_is_refilled(self):
+        self.sb.setup_match('One on One', ['A', 'B'])
+        self.sb.place_bet('Eric', 'A', 1000)
+        out = self.sb.resolve_match('B')
+        self.assertEqual(out['refills'], [('Eric', 50, 50)])
+        self.assertEqual(self.disk()['Eric']['wrestlebucks'], 50)
+
+    def test_broke_non_bettor_is_refilled(self):
+        # B4: a 0-balance user can't bet, so the old per-bettor refill
+        # never reached them.
+        self.sb.users['Zero'] = B.User('Zero')
+        self.sb.users['Zero'].wrestlebucks = 0
+        self.sb.setup_match('One on One', ['A', 'B'])
+        with self.assertRaises(B.SaltyBetError):
+            self.sb.place_bet('Zero', 'A', 1)
+        self.sb.place_bet('Adam', 'A', 10)
+        out = self.sb.resolve_match('A')
+        self.assertIn(('Zero', 50, 50), out['refills'])
+        self.assertEqual(self.bal('Zero'), 50)
+
+    def test_refill_on_startup(self):
+        self.write({'Zero': record('Zero', 0), 'Eric': record('Eric')})
+        sb = self.make(rng=FixedRng(77))
+        self.assertEqual(sb.refill_broke_users(), [('Zero', 77, 77)])
+        self.assertEqual(sb.refill_broke_users(), [])
+
+    def test_refill_amount_in_range(self):
+        sb = self.sb
+        sb.rng = B.random.Random(1)
+        sb.users['Eric'].wrestlebucks = 0
+        (_, amount, _), = sb.refill_broke_users()
+        self.assertTrue(B.BANKRUPTCY_REFILL[0] <= amount
+                        <= B.BANKRUPTCY_REFILL[1])
+
+
 if __name__ == '__main__':
     unittest.main()

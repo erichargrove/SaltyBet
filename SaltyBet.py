@@ -6,9 +6,29 @@ Each user starts with $1000 (WrestleBucks) and can bet on wrestling matches.
 
 import json
 import os
+import random
 import shutil
 import time
 from pathlib import Path
+
+
+# Number of wrestlers/teams in each match type.
+MATCH_TYPES = {
+    "One on One": 2,
+    "Triple Threat": 3,
+    "Fatal 4 Way": 4,
+    "Five Way": 5,
+    "Six Way": 6,
+    "Seven Way": 7,
+    "Eight Way": 8,
+}
+
+# Range of the random hand-out a broke user receives.
+BANKRUPTCY_REFILL = (10, 1000)
+
+
+class SaltyBetError(Exception):
+    """A user action was rejected; the message is meant for the user."""
 
 
 class DataFileError(Exception):
@@ -29,25 +49,21 @@ class User:
         self.wins = 0
         self.losses = 0
 
-    def place_bet(self, amount):
-        """Place a bet and deduct from WrestleBucks."""
-        if amount > self.wrestlebucks:
-            return False, "Insufficient WrestleBucks!"
-        if amount <= 0:
-            return False, "Bet amount must be positive!"
-
-        self.wrestlebucks -= amount
-        return True, f"Bet of {amount} WrestleBucks placed!"
-
     def win_bet(self, amount):
-        """Process a winning bet (double the bet amount)."""
-        winnings = amount * 2
-        self.wrestlebucks += winnings
-        self.wins += 1
-        return winnings
+        """Settle a winning bet of ``amount``.
 
-    def lose_bet(self):
-        """Process a losing bet (no payout)."""
+        Stakes are not taken when a bet is placed, only when the match is
+        resolved. A win pays out double the stake: the stake comes back plus
+        the same amount again, so the balance goes up by ``amount``.
+        Returns the payout (``2 * amount``).
+        """
+        self.wrestlebucks += amount
+        self.wins += 1
+        return amount * 2
+
+    def lose_bet(self, amount):
+        """Settle a losing bet: the stake is lost."""
+        self.wrestlebucks -= amount
         self.losses += 1
 
     def get_stats(self):
@@ -107,10 +123,14 @@ class User:
 class SaltyBet:
     """Main Salty Bet application."""
 
-    def __init__(self, data_file=None):
+    def __init__(self, data_file=None, rng=None):
         self.users = {}
-        self.current_match = None
+        # Open bets are kept only in memory and no money moves until the
+        # match is resolved, so a save during a match (or closing the app)
+        # never records a half-settled state.
+        self.current_match = None  # {'type': str, 'wrestlers': [str]}
         self.bets = {}  # {user_name: {'wrestler': str, 'amount': int}}
+        self.rng = rng or random.Random()
 
         # Set when the data file exists but could not be loaded. While it is
         # set, saving is refused so a bad load can never overwrite real data.
@@ -307,3 +327,120 @@ class SaltyBet:
         print(f"User '{name}' added with 1000 WrestleBucks!")
         self.save_users_to_file()
         return True
+
+    # ----- matches and bets -------------------------------------------------
+
+    def setup_match(self, match_type, wrestlers):
+        """Set up a new match. Refused while bets are open on the current one.
+
+        Returns the new match dict. Raises SaltyBetError if the input is
+        invalid or bets are still open.
+        """
+        if self.bets:
+            raise SaltyBetError(
+                "Bets are open on the current match. Resolve or cancel it "
+                "before setting up a new one.")
+        if match_type not in MATCH_TYPES:
+            raise SaltyBetError(f"Unknown match type: {match_type}")
+        names = [str(w).strip() for w in wrestlers]
+        if len(names) != MATCH_TYPES[match_type]:
+            raise SaltyBetError(
+                f"{match_type} needs {MATCH_TYPES[match_type]} wrestlers/teams.")
+        if not all(names):
+            raise SaltyBetError("All wrestler names must be filled!")
+        if len({n.casefold() for n in names}) != len(names):
+            raise SaltyBetError("Wrestler names must be unique!")
+        self.current_match = {'type': match_type, 'wrestlers': names}
+        self.bets = {}
+        return self.current_match
+
+    def place_bet(self, user_name, wrestler, amount):
+        """Record a bet on the current match. No money moves until resolve.
+
+        Raises SaltyBetError if the bet is not allowed.
+        """
+        if not self.current_match:
+            raise SaltyBetError("No match is currently set up!")
+        if user_name not in self.users:
+            raise SaltyBetError(f"User '{user_name}' not found!")
+        if user_name in self.bets:
+            raise SaltyBetError(
+                f"User '{user_name}' has already placed a bet for this match!")
+        if wrestler not in self.current_match['wrestlers']:
+            raise SaltyBetError(
+                f"Wrestler '{wrestler}' is not in the current match!")
+        if not isinstance(amount, int) or isinstance(amount, bool):
+            raise SaltyBetError("Please enter a valid whole number!")
+        if amount <= 0:
+            raise SaltyBetError("Bet amount must be positive!")
+        if amount > self.users[user_name].wrestlebucks:
+            raise SaltyBetError("Insufficient WrestleBucks!")
+        self.bets[user_name] = {'wrestler': wrestler, 'amount': amount}
+
+    def pending_amount(self, user_name):
+        """The stake ``user_name`` has on the open match (0 if none)."""
+        bet = self.bets.get(user_name)
+        return bet['amount'] if bet else 0
+
+    def cancel_match(self):
+        """Cancel the current match (no contest). Every bet is called off.
+
+        Stakes were never taken, so nobody gains or loses anything.
+        Returns the cancelled bets.
+        """
+        cancelled = self.bets
+        self.current_match = None
+        self.bets = {}
+        return cancelled
+
+    def refill_broke_users(self):
+        """Give every broke user (balance <= 0, no open bet) a random hand-out.
+
+        Returns a list of ``(name, amount_given, new_balance)``.
+        """
+        refills = []
+        for name, user in self.users.items():
+            if user.wrestlebucks <= 0 and name not in self.bets:
+                amount = self.rng.randint(*BANKRUPTCY_REFILL)
+                user.wrestlebucks += amount
+                refills.append((name, amount, user.wrestlebucks))
+        return refills
+
+    def resolve_match(self, winner):
+        """Settle every bet on the current match, refill broke users and save.
+
+        A match with no bets can be resolved too; it is simply closed.
+        Returns a dict with ``winner``, ``results`` (one dict per bet with
+        user, wrestler, amount, won, payout, net, balance), ``refills`` and
+        ``saved``. Raises SaltyBetError if there is no match or the winner
+        is not in it.
+        """
+        if not self.current_match:
+            raise SaltyBetError("No match to resolve!")
+        if winner not in self.current_match['wrestlers']:
+            raise SaltyBetError("Please select a winner from the current match!")
+
+        results = []
+        for user_name, bet in self.bets.items():
+            user = self.users[user_name]
+            amount = bet['amount']
+            won = bet['wrestler'] == winner
+            if won:
+                payout = user.win_bet(amount)
+                net = amount
+            else:
+                user.lose_bet(amount)
+                payout = 0
+                net = -amount
+            results.append({
+                'user': user_name, 'wrestler': bet['wrestler'],
+                'amount': amount, 'won': won, 'payout': payout, 'net': net,
+                'balance': user.wrestlebucks,
+            })
+
+        self.current_match = None
+        self.bets = {}
+        refills = self.refill_broke_users()
+        saved = self.save_users_to_file()
+        return {'winner': winner, 'results': results, 'refills': refills,
+                'saved': saved}

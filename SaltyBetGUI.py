@@ -5,8 +5,7 @@ Salty Bet GUI - A GUI version of the wrestling betting game using tkinter.
 
 import tkinter as tk
 from tkinter import ttk, messagebox, scrolledtext
-import random
-from SaltyBet import SaltyBet
+from SaltyBet import MATCH_TYPES, SaltyBet, SaltyBetError
 
 
 class SaltyBetGUI:
@@ -33,6 +32,41 @@ class SaltyBetGUI:
 
         # Tell the user if the data file could not be loaded
         self.report_load_failure()
+
+        # Users who are already broke (e.g. from an older version) get a
+        # hand-out now instead of being stuck at 0.
+        refills = self.salty_bet.refill_broke_users()
+        if refills:
+            saved = self.salty_bet.save_users_to_file()
+            self.update_display()
+            messagebox.showinfo("Bankruptcy Protection",
+                                "\n".join(self.refill_lines(refills)))
+            if not saved:
+                self.warn_save_failed()
+
+        # Closing the window with open bets asks first
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+
+    def on_close(self):
+        """Close the app; open bets are called off (no money was taken)."""
+        bets = self.salty_bet.bets
+        if bets and not messagebox.askokcancel(
+                "Open Bets",
+                f"{len(bets)} bet(s) are open on the current match.\n\n"
+                "Closing cancels the match. No WrestleBucks have been taken "
+                "yet, so nobody loses anything.\n\nClose anyway?"):
+            return
+        self.salty_bet.cancel_match()
+        self.root.destroy()
+
+    @staticmethod
+    def refill_lines(refills):
+        return [
+            f"💸 {name} is broke! The wrestling federation has given them "
+            f"{amount} WrestleBucks to keep them in the game!\n"
+            f"💰 {name} now has {balance} WrestleBucks."
+            for name, amount, balance in refills
+        ]
 
     def report_load_failure(self):
         """Warn about an unloadable data file and block saves until confirmed."""
@@ -184,10 +218,7 @@ class SaltyBetGUI:
         match_type_frame.pack(fill='x', padx=10, pady=10)
 
         self.match_type_var = tk.StringVar(value="One on One")
-        match_types = [
-            "One on One", "Triple Threat", "Fatal 4 Way", "Five Way",
-            "Six Way", "Seven Way", "Eight Way"
-        ]
+        match_types = list(MATCH_TYPES)
 
         match_type_combo = ttk.Combobox(match_type_frame,
                                         textvariable=self.match_type_var,
@@ -209,14 +240,23 @@ class SaltyBetGUI:
         self.wrestler_entries_frame = tk.Frame(wrestlers_frame, bg='#34495e')
         self.wrestler_entries_frame.pack(fill='x', padx=10, pady=10)
 
-        # Setup button
-        setup_match_btn = tk.Button(match_frame,
-                                    text="Setup Match",
-                                    command=self.setup_match_gui,
-                                    bg='#e74c3c',
-                                    fg='white',
-                                    font=('Arial', 10, 'bold'))
-        setup_match_btn.pack(pady=10)
+        # Setup / cancel buttons
+        buttons_frame = tk.Frame(match_frame)
+        buttons_frame.pack(pady=10)
+        self.setup_match_btn = tk.Button(buttons_frame,
+                                         text="Setup Match",
+                                         command=self.setup_match_gui,
+                                         bg='#e74c3c',
+                                         fg='white',
+                                         font=('Arial', 10, 'bold'))
+        self.setup_match_btn.pack(side='left', padx=5)
+        self.cancel_match_btn = tk.Button(buttons_frame,
+                                          text="Cancel Match (No Contest)",
+                                          command=self.cancel_match_gui,
+                                          bg='#7f8c8d',
+                                          fg='white',
+                                          font=('Arial', 10, 'bold'))
+        self.cancel_match_btn.pack(side='left', padx=5)
 
         # Current match display
         self.current_match_label = tk.Label(match_frame,
@@ -431,17 +471,7 @@ class SaltyBetGUI:
             widget.destroy()
 
         # Get number of wrestlers needed
-        match_type_counts = {
-            "One on One": 2,
-            "Triple Threat": 3,
-            "Fatal 4 Way": 4,
-            "Five Way": 5,
-            "Six Way": 6,
-            "Seven Way": 7,
-            "Eight Way": 8
-        }
-
-        wrestler_count = match_type_counts[self.match_type_var.get()]
+        wrestler_count = MATCH_TYPES[self.match_type_var.get()]
 
         # Create entry fields
         self.wrestler_entries = []
@@ -481,35 +511,30 @@ class SaltyBetGUI:
 
     def setup_match_gui(self):
         """Setup a match through the GUI."""
-        # Get wrestler names
-        wrestlers = []
-        for entry in self.wrestler_entries:
-            name = entry.get().strip()
-            if not name:
-                messagebox.showerror("Error",
-                                     "All wrestler names must be filled!")
-                return
-            wrestlers.append(name)
-
-        # Check for duplicates
-        if len(wrestlers) != len(set(w.lower() for w in wrestlers)):
-            messagebox.showerror("Error", "Wrestler names must be unique!")
+        wrestlers = [entry.get() for entry in self.wrestler_entries]
+        try:
+            self.salty_bet.setup_match(self.match_type_var.get(), wrestlers)
+        except SaltyBetError as e:
+            messagebox.showerror("Error", str(e))
             return
-
-        # Setup match in backend
-        self.salty_bet.current_match = {
-            'type': self.match_type_var.get(),
-            'wrestlers': wrestlers
-        }
-        self.salty_bet.bets = {}
-
-        # Update display
-        match_display = " vs ".join(wrestlers)
-        self.current_match_label.config(
-            text=f"{self.match_type_var.get()}: {match_display}")
         self.update_display()
-
         messagebox.showinfo("Success", "Match setup successfully!")
+
+    def cancel_match_gui(self):
+        """Cancel the current match; all bets are called off."""
+        if not self.salty_bet.current_match:
+            messagebox.showerror("Error", "No match is currently set up!")
+            return
+        n = len(self.salty_bet.bets)
+        if n and not messagebox.askyesno(
+                "Cancel Match",
+                f"Cancel the current match and call off {n} bet(s)?\n"
+                "Nobody wins or loses anything."):
+            return
+        self.salty_bet.cancel_match()
+        self.update_display()
+        messagebox.showinfo("Match Cancelled",
+                            "The match was cancelled. All bets are off.")
 
     def place_bet_gui(self):
         """Place a bet through the GUI."""
@@ -527,42 +552,11 @@ class SaltyBetGUI:
             messagebox.showerror("Error", "Please enter a valid number!")
             return
 
-        # Check if match is set up
-        if not self.salty_bet.current_match:
-            messagebox.showerror("Error", "No match is currently set up!")
+        try:
+            self.salty_bet.place_bet(user_name, wrestler, amount)
+        except SaltyBetError as e:
+            messagebox.showerror("Error", str(e))
             return
-
-        # Check if user exists
-        if user_name not in self.salty_bet.users:
-            messagebox.showerror("Error", f"User '{user_name}' not found!")
-            return
-
-        # Check if user already placed a bet
-        if user_name in self.salty_bet.bets:
-            messagebox.showerror(
-                "Error",
-                f"User '{user_name}' has already placed a bet for this match!")
-            return
-
-        # Check if wrestler is valid
-        if wrestler not in self.salty_bet.current_match['wrestlers']:
-            messagebox.showerror(
-                "Error", f"Wrestler '{wrestler}' is not in the current match!")
-            return
-
-        # Get user and place bet using backend method
-        user = self.salty_bet.users[user_name]
-        success, message = user.place_bet(amount)
-        
-        if not success:
-            messagebox.showerror("Error", message)
-            return
-
-        # Record the bet in the match
-        self.salty_bet.bets[user_name] = {
-            'wrestler': wrestler,
-            'amount': amount
-        }
 
         self.bet_amount_entry.delete(0, tk.END)
         self.update_display()
@@ -576,64 +570,39 @@ class SaltyBetGUI:
             messagebox.showerror("Error", "Please select a winner!")
             return
 
-        if not self.salty_bet.current_match:
-            messagebox.showerror("Error", "No match to resolve!")
+        try:
+            outcome = self.salty_bet.resolve_match(winner)
+        except SaltyBetError as e:
+            messagebox.showerror("Error", str(e))
             return
 
-        if not self.salty_bet.bets:
-            messagebox.showerror("Error", "No bets placed for this match!")
-            return
-
-        # Process bets
-        results = []
-        bankruptcy_messages = []
-
-        for user_name, bet_info in self.salty_bet.bets.items():
-            user = self.salty_bet.users[user_name]
-            if bet_info['wrestler'] == winner:
-                winnings = user.win_bet(bet_info['amount'])
-                results.append(
-                    f"{user_name}: Won! +{winnings} WrestleBucks (Total: {user.wrestlebucks})"
-                )
+        lines = []
+        for r in outcome['results']:
+            if r['won']:
+                lines.append(
+                    f"{r['user']}: Won! Bet {r['amount']}, paid out "
+                    f"{r['payout']} (net +{r['net']}). "
+                    f"Total: {r['balance']} WrestleBucks")
             else:
-                user.lose_bet()
-                results.append(
-                    f"{user_name}: Lost! WrestleBucks remain: {user.wrestlebucks}"
-                )
-
-            # Check for bankruptcy and capture the message
-            if user.wrestlebucks <= 0:
-                # Generate random amount and create bankruptcy message
-                random_amount = random.randint(10, 1000)
-                user.wrestlebucks += random_amount
-                bankruptcy_message = f"\n💸 {user.name} is broke! The wrestling federation has given them {random_amount} WrestleBucks to keep them in the game!\n💰 {user.name} now has {user.wrestlebucks} WrestleBucks."
-                bankruptcy_messages.append(bankruptcy_message)
-
-        # Save data
-        if not self.salty_bet.save_users_to_file():
-            self.warn_save_failed()
-
-        # Clear match
-        self.salty_bet.current_match = None
-        self.salty_bet.bets = {}
-        # Reset current match label in UI
-        self.current_match_label.config(text="No match set up")
+                lines.append(
+                    f"{r['user']}: Lost {r['amount']} WrestleBucks. "
+                    f"Total: {r['balance']} WrestleBucks")
+        if not lines:
+            lines.append("No bets were placed on this match.")
 
         # Display results
         self.results_text.delete(1.0, tk.END)
         self.results_text.insert(tk.END, f"🏆 {winner} wins the match!\n\n")
-
-        # Add bet results
-        for result in results:
-            self.results_text.insert(tk.END, result + "\n")
-
-        # Add bankruptcy messages if any
-        if bankruptcy_messages:
+        for line in lines:
+            self.results_text.insert(tk.END, line + "\n")
+        if outcome['refills']:
             self.results_text.insert(tk.END, "\n")
-            for message in bankruptcy_messages:
-                self.results_text.insert(tk.END, message + "\n")
+            for message in self.refill_lines(outcome['refills']):
+                self.results_text.insert(tk.END, "\n" + message + "\n")
 
         self.update_display()
+        if not outcome['saved']:
+            self.warn_save_failed()
         messagebox.showinfo("Match Resolved", f"{winner} wins!")
 
     def update_betting_options(self, event=None):
@@ -641,8 +610,13 @@ class SaltyBetGUI:
         user_name = self.betting_user_var.get()
         if user_name and user_name in self.salty_bet.users:
             user = self.salty_bet.users[user_name]
-            self.user_money_label.config(
-                text=f"Current: {user.wrestlebucks} WrestleBucks")
+            text = f"Current: {user.wrestlebucks} WrestleBucks"
+            pending = self.salty_bet.pending_amount(user_name)
+            if pending:
+                text += f" ({pending} on the open match)"
+            self.user_money_label.config(text=text)
+        else:
+            self.user_money_label.config(text="")
 
         # Update wrestler options
         if self.salty_bet.current_match:
@@ -660,12 +634,27 @@ class SaltyBetGUI:
 
     def update_display(self):
         """Update all GUI displays."""
+        self.update_match_display()
         self.update_users_display()
         self.update_betting_display()
         self.update_resolution_display()
         # Ensure betting wrestler options reflect current match state
         self.update_betting_options()
         self.update_stats_display()
+
+    def update_match_display(self):
+        """Show the current match and enable the buttons that apply."""
+        match = self.salty_bet.current_match
+        if match:
+            self.current_match_label.config(
+                text=f"{match['type']}: {' vs '.join(match['wrestlers'])}")
+            self.cancel_match_btn.config(state='normal')
+        else:
+            self.current_match_label.config(text="No match set up")
+            self.cancel_match_btn.config(state='disabled')
+        # A new match can't replace one that has open bets.
+        self.setup_match_btn.config(
+            state='disabled' if self.salty_bet.bets else 'normal')
 
     def update_users_display(self):
         """Update the users list display."""
@@ -691,7 +680,8 @@ class SaltyBetGUI:
         # Update current bets
         self.bets_text.delete(1.0, tk.END)
         if self.salty_bet.bets:
-            self.bets_text.insert(tk.END, "Current Bets:\n")
+            self.bets_text.insert(
+                tk.END, "Current Bets (settled when the match is resolved):\n")
             for user_name, bet_info in self.salty_bet.bets.items():
                 self.bets_text.insert(
                     tk.END,
