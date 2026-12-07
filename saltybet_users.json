@@ -1,0 +1,14 @@
+{
+  "Eric": {
+    "name": "Eric",
+    "wrestlebucks": 1310,
+    "wins": 3,
+    "losses": 2
+  },
+  "Adam": {
+    "name": "Adam",
+    "wrestlebucks": 796,
+    "wins": 2,
+    "losses": 3
+  }
+}
