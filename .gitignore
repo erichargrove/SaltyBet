@@ -1,3 +1,6 @@
 *.json
+saltybet_users.json*
+temp_saltybet_users.json*
 
 __pycache__/
+*.pyc
