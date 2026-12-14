@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "saltybet"
+version = "2.0.0"
+description = "Bet fake WrestleBucks on fake wrestling matches, in your browser"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.110",
+    "uvicorn>=0.29",
+]
+
+[project.optional-dependencies]
+dev = ["httpx>=0.27"]
+
+[project.scripts]
+saltybet = "saltybet_web.__main__:main"
+
+[tool.setuptools]
+py-modules = ["SaltyBet"]
+
+[tool.setuptools.packages.find]
+include = ["saltybet_web*"]
+
+[tool.setuptools.package-data]
+saltybet_web = ["static/*"]
