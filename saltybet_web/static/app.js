@@ -236,7 +236,7 @@ function renderBanners() {
 
 function refillLine(r) {
   return h("p", { class: "refill" }, "💸 ", h("strong", {}, r.user),
-    ` was broke! The wrestling federation gave them ${bucks(r.amount)} to keep them in the game. They now have ${bucks(r.balance)}.`);
+    ` went broke! The wrestling federation gave them ${bucks(r.amount)} to keep them in the game. They now have ${bucks(r.balance)}.`);
 }
 
 function renderBlocked() {
