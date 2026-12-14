@@ -272,7 +272,7 @@ class SaltyBet:
             f.close()
             raise AlreadyRunningError(
                 f"SaltyBet is already running with the data file "
-                f"{self.data_file}. Close the other window first.") from None
+                f"{self.data_file}. Close the other copy first.") from None
         self._lock_file = f
 
     def close(self):
@@ -431,6 +431,31 @@ class SaltyBet:
         self.users = {}
         self.load_failed = False
 
+    def can_start_over(self):
+        """True if "start over" may be offered after a failed load.
+
+        Only when a copy of the unloadable file was made: without one, the
+        next save would destroy the only copy of the data.
+        """
+        return self.load_failed and self.corrupt_backup is not None
+
+    def start_over(self):
+        """Start over after a failed load, refusing when it is not safe.
+
+        Raises SaltyBetError if nothing failed to load or no backup copy of
+        the unloadable file could be made.
+        """
+        if not self.load_failed:
+            raise SaltyBetError("The data file loaded fine; there is nothing "
+                                "to start over from.")
+        if self.corrupt_backup is None:
+            raise SaltyBetError(
+                "A backup copy of the data file could NOT be made, so "
+                "starting over is not allowed: it would destroy the only "
+                "copy. Close SaltyBet, copy the data file somewhere safe "
+                "(or fix it), move it out of the way, then restart.")
+        self.acknowledge_load_failure()
+
     def get_data_file_location(self):
         """Get the current data file location."""
         return self.data_file
@@ -462,7 +487,7 @@ class SaltyBet:
     def can_delete_user(self, name):
         """Why ``name`` can't be deleted right now, or None if it can.
 
-        The single place for the rules delete_user enforces, so the GUI can
+        The single place for the rules delete_user enforces, so the UI can
         refuse before asking for confirmation.
         """
         if name not in self.users:
@@ -525,16 +550,18 @@ class SaltyBet:
         self.bets = {}
         return self.current_match
 
-    def place_bet(self, user_name, wrestler, amount):
+    def place_bet(self, user_name, wrestler, amount, replace=False):
         """Record a bet on the current match. No money moves until resolve.
 
+        With ``replace=True`` an existing bet by ``user_name`` is changed
+        (side and stake); otherwise a second bet is refused.
         Raises SaltyBetError if the bet is not allowed.
         """
         if not self.current_match:
             raise SaltyBetError("No match is currently set up!")
         if user_name not in self.users:
             raise SaltyBetError(f"User '{user_name}' not found!")
-        if user_name in self.bets:
+        if user_name in self.bets and not replace:
             raise SaltyBetError(
                 f"User '{user_name}' has already placed a bet for this match!")
         if wrestler not in self.current_match['wrestlers']:
@@ -547,6 +574,39 @@ class SaltyBet:
         if amount > self.users[user_name].wrestlebucks:
             raise SaltyBetError("Insufficient WrestleBucks!")
         self.bets[user_name] = {'wrestler': wrestler, 'amount': amount}
+
+    def withdraw_bet(self, user_name):
+        """Take back ``user_name``'s bet on the open match.
+
+        No money moved when it was placed, so nothing changes but the bet.
+        Returns the withdrawn bet. Raises SaltyBetError if there is none.
+        """
+        if user_name not in self.bets:
+            raise SaltyBetError(f"User '{user_name}' has no bet to withdraw!")
+        return self.bets.pop(user_name)
+
+    def quick_stakes(self, user_name):
+        """Quick-stake amounts for ``user_name``: a quarter, half or all.
+
+        Rounded down, but at least 1 while the user has any money, so every
+        quick stake is a valid bet. All 0 when the user is broke.
+        """
+        balance = self.users[user_name].wrestlebucks
+        if balance <= 0:
+            return {'quarter': 0, 'half': 0, 'all_in': 0}
+        return {'quarter': max(1, balance // 4), 'half': max(1, balance // 2),
+                'all_in': balance}
+
+    def startup_refill(self):
+        """Hand out money to users who are already broke when the app starts.
+
+        Older versions could leave a user at 0. Returns
+        ``(refills, saved)``; ``saved`` is None when nobody needed money.
+        """
+        refills = self.refill_broke_users()
+        if not refills:
+            return refills, None
+        return refills, self.save_users_to_file()
 
     def pending_amount(self, user_name):
         """The stake ``user_name`` has on the open match (0 if none)."""
