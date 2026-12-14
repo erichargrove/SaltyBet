@@ -7,9 +7,13 @@ Each user starts with $1000 (WrestleBucks) and can bet on wrestling matches.
 import json
 import os
 import random
+import re
 import shutil
+import stat
 import sys
+import tempfile
 import time
+import unicodedata
 from pathlib import Path
 
 try:
@@ -50,6 +54,14 @@ class AlreadyRunningError(SaltyBetError):
     """Another SaltyBet instance is already using the same data file."""
 
 
+class LockUnavailableError(SaltyBetError):
+    """The data file lock could not be created, so it is not safe to run.
+
+    Without the lock a second copy could open the same file and the two
+    would overwrite each other's changes, so SaltyBet refuses to start.
+    """
+
+
 def default_data_file():
     """The one place user data lives, unless SALTYBET_DATA_FILE overrides it.
 
@@ -85,6 +97,78 @@ def legacy_data_files():
 
 class DataFileError(Exception):
     """The data file exists but could not be read or failed validation."""
+
+
+# Unicode categories never allowed in a name: control characters (Cc),
+# format characters such as zero-width spaces and bidi overrides (Cf),
+# lone surrogates (Cs) and line/paragraph separators (Zl, Zp).
+_FORBIDDEN_CATEGORIES = {'Cc', 'Cf', 'Cs', 'Zl', 'Zp'}
+_ZWJ = '\u200d'  # Allowed only inside emoji sequences, see name_problem.
+
+
+def name_problem(name):
+    """Why ``name`` is not usable text, or None if it is.
+
+    Shared by every place a name comes in (players, wrestlers, the data
+    file). A name must be a str that can be encoded as UTF-8 (no lone
+    surrogates; those made every web response fail), and must not contain
+    control or invisible format characters, which make look-alike names.
+    The zero-width joiner is allowed between two non-ASCII characters only,
+    because emoji such as family or flag sequences need it.
+    """
+    if not isinstance(name, str):
+        return "Names must be text."
+    try:
+        name.encode('utf-8')
+    except UnicodeEncodeError:
+        return "Names can't contain broken (unpaired surrogate) characters."
+    for i, ch in enumerate(name):
+        if ch == _ZWJ:
+            before = name[i - 1] if i > 0 else ''
+            after = name[i + 1] if i + 1 < len(name) else ''
+            if before > '\x7f' and after > '\x7f' and before != _ZWJ:
+                continue
+        if unicodedata.category(ch) in _FORBIDDEN_CATEGORIES:
+            return ("Names can't contain control characters, line breaks or "
+                    "invisible formatting characters.")
+    return None
+
+
+def clean_name(name, empty_message="Please enter a user name!"):
+    """Normalize a name typed by a user, or raise SaltyBetError.
+
+    Returns the name NFC-normalized (so the same visible text is always
+    stored the same way) and stripped. Raises SaltyBetError with
+    ``empty_message`` if nothing is left, or the reason from name_problem.
+    """
+    if not isinstance(name, str):
+        raise SaltyBetError(empty_message)
+    problem = name_problem(name)
+    if problem:
+        raise SaltyBetError(problem)
+    name = unicodedata.normalize('NFC', name).strip()
+    if not name:
+        raise SaltyBetError(empty_message)
+    return name
+
+
+def name_key(name):
+    """The form two names are compared in: case and normalization folded."""
+    return unicodedata.normalize('NFC', name.casefold())
+
+
+def _current_umask():
+    """The process umask (the mode bits new files don't get)."""
+    try:
+        with open('/proc/self/status', encoding='ascii') as f:
+            for line in f:
+                if line.startswith('Umask:'):
+                    return int(line.split()[1], 8)
+    except (OSError, ValueError):
+        pass
+    mask = os.umask(0o022)
+    os.umask(mask)
+    return mask
 
 
 def _is_count(value):
@@ -149,6 +233,14 @@ class User:
         """
         if not isinstance(name, str) or not name.strip():
             raise DataFileError(f"Invalid user name key: {name!r}")
+        try:
+            name.encode('utf-8')
+        except UnicodeEncodeError:
+            # Such a name can't be sent to the browser; loading it would
+            # make every page load fail.
+            raise DataFileError(
+                f"User name {name!r} is not valid text (it contains an "
+                f"unpaired surrogate character)") from None
         if not isinstance(data, dict):
             raise DataFileError(f"Record for {name!r} is not an object")
         missing = [k for k in ('name', 'wrestlebucks', 'wins', 'losses')
@@ -193,17 +285,93 @@ class SaltyBet:
 
         # Path an older data file was copied from on first start, if any.
         self.migrated_from = None
-        self._lock_file = None
+        self._lock_files = []
+        try:
+            self._open(data_file, lock)
+        except BaseException:
+            self.close()
+            raise
 
+    def _open(self, data_file, lock):
+        """Pick the data file, lock it, migrate old data and load it."""
         if data_file is None:
             self.data_file = default_data_file()
-            self._migrate_legacy_file()
+            if lock:
+                # Lock the target before migrating, so two first starts at
+                # once can't both migrate (and end up on different files).
+                try:
+                    self._acquire_lock()
+                except LockUnavailableError:
+                    old = self._legacy_fallback()
+                    if old is None:
+                        raise
+                    # The target location can't even hold a lock file, so
+                    # it can't hold the data either: use the old file.
+                    print(f"Can't use {self.data_file}; using {old} directly.")
+                    self.data_file = str(old)
+                    self._acquire_lock()
+                else:
+                    self._migrate_legacy_file()
+            else:
+                self._migrate_legacy_file()
         else:
             self.data_file = str(data_file)
-
-        if lock:
-            self._acquire_lock()
+            if lock:
+                self._acquire_lock()
+        if self._lock_files:
+            self._remove_stale_temp_files()
         self.load_users_from_file()
+
+    @property
+    def _lock_file(self):
+        """The main lock (on the data file this instance started with)."""
+        return self._lock_files[0] if self._lock_files else None
+
+    def _legacy_fallback(self):
+        """The old file to use when the fixed location is unusable, or None."""
+        if os.path.exists(self.data_file):
+            return None
+        for old in legacy_data_files():
+            if old.is_file():
+                return old
+        return None
+
+    @staticmethod
+    def _temp_name_pattern(data_path):
+        """Matches the temp files saves and migration create for data_path."""
+        return re.compile(re.escape(data_path.name)
+                          + r'(\.[A-Za-z0-9_]+)?\.tmp')
+
+    @staticmethod
+    def _make_temp_file(data_path):
+        """Create a new, uniquely named temp file next to data_path.
+
+        A unique name means two writers can never write to or move each
+        other's temp file. Returns ``(fd, Path)``.
+        """
+        fd, tmp = tempfile.mkstemp(dir=data_path.parent,
+                                   prefix=data_path.name + '.', suffix='.tmp')
+        return fd, Path(tmp)
+
+    def _remove_stale_temp_files(self):
+        """Delete temp files left by a killed save or migration.
+
+        Only called while holding the lock: every writer holds it, so any
+        temp file that exists now belongs to nobody. Temp files never hold
+        the only copy of anything; the data file is replaced atomically.
+        """
+        data_path = Path(os.path.realpath(self.data_file))
+        pattern = self._temp_name_pattern(data_path)
+        try:
+            names = os.listdir(data_path.parent)
+        except OSError:
+            return
+        for name in names:
+            if pattern.fullmatch(name):
+                try:
+                    os.unlink(data_path.parent / name)
+                except OSError:
+                    pass
 
     def _migrate_legacy_file(self):
         """On first start, copy data written by an older version.
@@ -214,20 +382,23 @@ class SaltyBet:
         (the old file is left in place). If the copy fails, keep using the
         old file rather than silently starting fresh.
 
-        The copy goes to ``<data_file>.tmp``, is fsynced and only then moved
-        onto the data file with os.replace, so an interrupted copy never
-        leaves a partial data file (which would make the exists() check
-        skip migration on every later start).
+        Runs while holding the lock on the target, so only one instance can
+        migrate. The copy goes to a uniquely named temp file, is fsynced and
+        only then moved onto the data file with os.replace, so an
+        interrupted copy never leaves a partial data file (which would make
+        the exists() check skip migration on every later start).
         """
         if os.path.exists(self.data_file):
             return
-        data_path = Path(self.data_file)
-        tmp_path = data_path.with_name(data_path.name + '.tmp')
+        data_path = Path(os.path.realpath(self.data_file))
         for old in legacy_data_files():
             if not old.is_file():
                 continue
+            tmp_path = None
             try:
                 data_path.parent.mkdir(parents=True, exist_ok=True)
+                fd, tmp_path = self._make_temp_file(data_path)
+                os.close(fd)
                 shutil.copy2(old, tmp_path)
                 with open(tmp_path, 'r+b') as f:
                     f.flush()
@@ -235,15 +406,25 @@ class SaltyBet:
                 os.replace(tmp_path, data_path)
                 self._fsync_dir(data_path.parent)
             except BaseException as e:
-                try:
-                    tmp_path.unlink()
-                except OSError:
-                    pass
+                if tmp_path is not None:
+                    try:
+                        tmp_path.unlink()
+                    except OSError:
+                        pass
                 if not isinstance(e, Exception):
                     raise  # KeyboardInterrupt etc.: retried on next start.
+                if os.path.exists(self.data_file):
+                    # Someone else's copy finished: that is the data now.
+                    print(f"Could not copy {old} to {self.data_file}: {e}. "
+                          f"It exists now, so it is used.")
+                    return
                 print(f"Could not copy {old} to {self.data_file}: {e}. "
                       f"Using {old} directly.")
                 self.data_file = str(old)
+                if self._lock_files:
+                    # Also lock the old file, so nothing else can use it
+                    # unlocked while this instance does.
+                    self._acquire_lock()
                 return
             self.migrated_from = str(old)
             print(f"Copied existing user data from {old} to {self.data_file}")
@@ -255,16 +436,13 @@ class SaltyBet:
         Two running instances would each overwrite the other's changes, so
         a second instance on the same data file is refused. The OS drops the
         lock when the process exits, even after a crash.
+
+        Never runs unlocked: if the lock file can't be opened (for example
+        it was made read-only), its permissions are repaired; if it still
+        can't be opened, LockUnavailableError is raised.
         """
         lock_path = f"{self.data_file}.lock"
-        try:
-            Path(lock_path).parent.mkdir(parents=True, exist_ok=True)
-            f = open(lock_path, 'a+')
-        except OSError as e:
-            # Can't even create the lock file (read-only location). Saving
-            # will fail too and say so; reading still works.
-            print(f"Could not create lock file {lock_path}: {e}")
-            return
+        f = self._open_lock_file(lock_path)
         try:
             if fcntl:
                 fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -276,22 +454,54 @@ class SaltyBet:
             raise AlreadyRunningError(
                 f"SaltyBet is already running with the data file "
                 f"{self.data_file}. Close the other copy first.") from None
-        self._lock_file = f
+        self._lock_files.append(f)
+
+    @staticmethod
+    def _open_lock_file(lock_path):
+        """Open (creating if needed) the lock file, or raise LockUnavailableError.
+
+        The lock file is never deleted and recreated: another copy may hold
+        a lock on the existing file, and a new file would not conflict with
+        it. A lock file without write permission gets it back with chmod
+        (same file); failing that, on POSIX a read-only handle is enough to
+        lock it.
+        """
+        try:
+            Path(lock_path).parent.mkdir(parents=True, exist_ok=True)
+            return open(lock_path, 'a+')
+        except OSError as e:
+            first_error = e
+        if os.path.exists(lock_path):
+            try:
+                mode = stat.S_IMODE(os.stat(lock_path).st_mode)
+                os.chmod(lock_path, mode | stat.S_IRUSR | stat.S_IWUSR)
+                return open(lock_path, 'a+')
+            except OSError:
+                pass
+            if fcntl:
+                try:
+                    return open(lock_path, 'r')
+                except OSError:
+                    pass
+        raise LockUnavailableError(
+            f"Could not create the lock file {lock_path}: {first_error}. "
+            f"SaltyBet uses it to make sure only one copy uses the data file "
+            f"at a time, so it won't run without it. Check that the folder "
+            f"and the lock file can be written to, then try again.")
 
     def close(self):
-        """Release the data file lock. Safe to call more than once."""
-        f, self._lock_file = self._lock_file, None
-        if f is None:
-            return
-        try:
-            if fcntl:
-                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
-            else:
-                f.seek(0)
-                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
-        except OSError:
-            pass
-        f.close()
+        """Release the data file lock(s). Safe to call more than once."""
+        files, self._lock_files = self._lock_files, []
+        for f in reversed(files):
+            try:
+                if fcntl:
+                    fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+                else:
+                    f.seek(0)
+                    msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+            f.close()
 
     def __enter__(self):
         return self
@@ -317,27 +527,35 @@ class SaltyBet:
             return False
 
         users_data = {name: user.to_dict() for name, user in self.users.items()}
-        data_path = Path(self.data_file)
-        tmp_path = data_path.with_name(data_path.name + '.tmp')
+        # Write next to the real file: if the data file is a symlink, the
+        # file it points to is replaced and the link is kept.
+        data_path = Path(os.path.realpath(self.data_file))
+        tmp_path = None
         try:
             data_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(tmp_path, 'w', encoding='utf-8') as f:
+            fd, tmp_path = self._make_temp_file(data_path)
+            with open(fd, 'w', encoding='utf-8') as f:
                 json.dump(users_data, f, indent=2)
                 f.flush()
                 os.fsync(f.fileno())
             if data_path.exists():
+                # Keep the data file's permissions (mkstemp makes it 0600).
+                shutil.copymode(data_path, tmp_path)
                 try:
                     shutil.copy2(data_path,
                                  data_path.with_name(data_path.name + '.bak'))
                 except OSError:
                     pass  # The backup is best effort; the save still is atomic.
+            else:
+                os.chmod(tmp_path, 0o666 & ~_current_umask())
             os.replace(tmp_path, data_path)
             self._fsync_dir(data_path.parent)
         except BaseException as e:
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
             if not isinstance(e, Exception):
                 raise  # KeyboardInterrupt etc.: the real file is untouched.
             self.last_save_error = f"Could not save to {self.data_file}: {e}"
@@ -466,21 +684,20 @@ class SaltyBet:
     def add_user(self, name):
         """Add a new user with 1000 WrestleBucks and save.
 
-        The name is stripped; it must be non-empty, at most MAX_NAME_LENGTH
-        characters, and differ from every existing name ignoring case.
+        The name is NFC-normalized and stripped; it must be non-empty, valid
+        text (see name_problem), at most MAX_NAME_LENGTH characters, and
+        differ from every existing name ignoring case.
         Returns ``(name, saved)``: the stored name and whether the save
         worked (see ``last_save_error``). Raises SaltyBetError if the name
         is rejected; nothing is saved then.
         """
-        name = name.strip() if isinstance(name, str) else ''
-        if not name:
-            raise SaltyBetError("Please enter a user name!")
+        name = clean_name(name)
         if len(name) > MAX_NAME_LENGTH:
             raise SaltyBetError(
                 f"User names can be at most {MAX_NAME_LENGTH} characters!")
-        folded = name.casefold()
+        folded = name_key(name)
         for existing in self.users:
-            if existing.casefold() == folded:
+            if name_key(existing) == folded:
                 raise SaltyBetError(f"User '{existing}' already exists!")
 
         self.users[name] = User(name)
@@ -593,13 +810,13 @@ class SaltyBet:
                 "before setting up a new one.")
         if match_type not in MATCH_TYPES:
             raise SaltyBetError(f"Unknown match type: {match_type}")
-        names = [str(w).strip() for w in wrestlers]
-        if len(names) != MATCH_TYPES[match_type]:
+        wrestlers = list(wrestlers)
+        if len(wrestlers) != MATCH_TYPES[match_type]:
             raise SaltyBetError(
                 f"{match_type} needs {MATCH_TYPES[match_type]} wrestlers/teams.")
-        if not all(names):
-            raise SaltyBetError("All wrestler names must be filled!")
-        if len({n.casefold() for n in names}) != len(names):
+        names = [clean_name(str(w), "All wrestler names must be filled!")
+                 for w in wrestlers]
+        if len({name_key(n) for n in names}) != len(names):
             raise SaltyBetError("Wrestler names must be unique!")
         self.current_match = {'type': match_type, 'wrestlers': names}
         self.bets = {}

@@ -516,6 +516,115 @@ class ServingTests(WebTest):
         self.assertEqual(local.get('/api/health').status_code, 200)
 
 
+class NameApiTests(WebTest):
+    """N1: names that can't be sent back as JSON are refused."""
+
+    def post_raw(self, c, url, body):
+        return c.post(url, content=body.encode('ascii'),
+                      headers={'content-type': 'application/json'})
+
+    def test_unencodable_names_are_refused_and_state_still_works(self):
+        # N1: this used to be saved, then every state response was a 500.
+        self.write({'Eric': record('Eric')})
+        c = self.client()
+        self.assertIn('surrogate', self.error(
+            self.post_raw(c, '/api/users', '{"name": "Bad\\ud800"}')))
+        self.assertIn('surrogate', self.error(self.post_raw(
+            c, '/api/match',
+            '{"type": "One on One", "wrestlers": ["A", "B\\ud800"]}')))
+        self.assertIn('control', self.error(
+            c.post('/api/users', json={'name': 'Eric​'})))
+        st = self.ok(c.get('/api/state'))
+        self.assertEqual(list(self.users(st)), ['Eric'])
+        self.assertIsNone(st['match'])
+        self.assertEqual(list(self.disk()), ['Eric'])
+
+    def test_unencodable_name_in_file_shows_the_load_failed_screen(self):
+        with open(self.path, 'w', encoding='ascii') as f:
+            f.write('{"Bad\\ud800": {"name": "Bad\\ud800", "wrestlebucks": 1,'
+                    ' "wins": 0, "losses": 0}}')
+        c = self.client()
+        st = self.ok(c.get('/api/state'))['status']
+        self.assertTrue(st['load_failed'])
+        self.assertFalse(st['saving_enabled'])
+        self.assertTrue(st['can_start_over'])
+
+
+class FramingTests(WebTest):
+    """N3: no other page may show SaltyBet in a frame."""
+
+    def assert_no_framing(self, response):
+        self.assertEqual(response.headers.get('x-frame-options'), 'DENY',
+                         f"{response.request.url} {response.status_code}")
+        self.assertEqual(response.headers.get('content-security-policy'),
+                         "frame-ancestors 'none'")
+
+    def test_every_response_forbids_framing(self):
+        # N3: another page could frame the app and clickjack Delete.
+        self.write({'Eric': record('Eric')})
+        c = self.client()
+        responses = [
+            c.get('/'), c.get('/static/app.js'), c.get('/static/nope.js'),
+            c.get('/api/state'), c.get('/api/health'), c.get('/nope'),
+            c.post('/api/users', json={'name': ''}),             # 400
+            c.post('/api/users', json={}),                       # 422 -> 400
+            c.delete('/api/users/Nobody'),                       # 400
+            c.get('/api/state', headers={'host': 'evil.example'}),  # 403
+            c.post('/api/users', json={'name': 'X'},
+                   headers={'origin': 'http://evil.example'}),   # 403
+            c.post('/api/users', json={'name': 'Cara'}),         # 200
+        ]
+        self.assertLessEqual({200, 400, 403, 404},
+                             {r.status_code for r in responses})
+        for r in responses:
+            self.assert_no_framing(r)
+
+    def test_server_errors_forbid_framing(self):
+        c = TestClient(create_app(session=GameSession(data_file=self.path)),
+                       base_url='http://127.0.0.1',
+                       raise_server_exceptions=False)
+        self.addCleanup(c.app.state.session.close)
+        with mock.patch.object(GameSession, 'snapshot',
+                               side_effect=RuntimeError('boom')):
+            r = c.get('/api/state')
+        self.assertEqual(r.status_code, 500)
+        self.assert_no_framing(r)
+
+    def test_not_ready_responses_forbid_framing(self):
+        other = B.SaltyBet(data_file=self.path)
+        self.addCleanup(other.close)
+        c = self.client()
+        r = c.post('/api/users', json={'name': 'X'})
+        self.assertEqual(r.status_code, 503)
+        self.assert_no_framing(r)
+
+
+class LockFileApiTests(WebTest):
+    """N4: without a lock file the game is blocked, not run unlocked."""
+
+    def test_no_lock_file_blocks_the_game(self):
+        # N4: the app used to run unlocked, so updates could be lost.
+        if os.geteuid() == 0:
+            self.skipTest('root ignores permissions')
+        self.write({'Eric': record('Eric')})
+        os.chmod(self.dir, 0o555)
+        self.addCleanup(os.chmod, self.dir, 0o755)
+        c = self.client()
+        st = self.ok(c.get('/api/state'))
+        self.assertFalse(st['status']['ready'])
+        self.assertFalse(st['status']['saving_enabled'])
+        self.assertTrue(st['status']['lock_unavailable'])
+        self.assertIsNone(st['status']['lock_error'])
+        self.assertIn('lock file', st['status']['startup_error'])
+        self.assertEqual(st['users'], [])
+        self.assertIn('lock file', self.error(
+            c.post('/api/users', json={'name': 'X'}), status=503))
+        os.chmod(self.dir, 0o755)
+        st = self.ok(c.post('/api/session/retry'))['state']['status']
+        self.assertTrue(st['ready'])
+        self.assertFalse(st['lock_unavailable'])
+
+
 @unittest.skipIf(TestClient is None, "web dependencies not installed")
 class LauncherTests(unittest.TestCase):
 

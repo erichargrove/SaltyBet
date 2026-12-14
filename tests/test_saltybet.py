@@ -8,6 +8,7 @@ import glob
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -867,6 +868,292 @@ class DefaultPathTests(TempDirTest):
                 self.dir, 'saltybet', 'saltybet_users.json'))
             os.environ['SALTYBET_DATA_FILE'] = self.path
             self.assertEqual(B.default_data_file(), self.path)
+
+
+class NameValidationTests(TempDirTest):
+    """N1, N11: names must be valid, visible, normalized text."""
+
+    def setUp(self):
+        super().setUp()
+        self.write({'Eric': record('Eric')})
+        self.sb = self.make()
+
+    def test_unencodable_names_are_rejected_and_not_saved(self):
+        # N1: a lone surrogate was saved, then every web response failed.
+        before = self.disk()
+        for bad in ['Bad\ud800', '\udc00', 'x\udfffy']:
+            with self.subTest(name=ascii(bad)):
+                with self.assertRaises(B.SaltyBetError):
+                    self.sb.add_user(bad)
+        self.assertEqual(list(self.sb.users), ['Eric'])
+        self.assertEqual(self.disk(), before)
+
+    def test_unencodable_wrestler_names_are_rejected(self):
+        with self.assertRaises(B.SaltyBetError):
+            self.sb.setup_match('One on One', ['A', 'B\ud800'])
+        self.assertIsNone(self.sb.current_match)
+
+    def test_control_and_format_characters_are_rejected(self):
+        # N11: invisible or look-alike names.
+        bad = ['line\nbreak', 'tab\tx', 'Eric​', '‮evil',
+               'a b', 'nul\x00', 'Er‍ic', '‍']
+        for name in bad:
+            with self.subTest(name=ascii(name)):
+                with self.assertRaises(B.SaltyBetError):
+                    self.sb.add_user(name)
+                with self.assertRaises(B.SaltyBetError):
+                    self.sb.setup_match('One on One', ['A', name])
+        self.assertEqual(list(self.sb.users), ['Eric'])
+
+    def test_names_are_nfc_normalized(self):
+        name, saved = self.sb.add_user('Zoë')  # decomposed "Zoë"
+        self.assertEqual((name, saved), ('Zoë', True))
+        self.assertIn('Zoë', self.disk())
+        with self.assertRaises(B.SaltyBetError):
+            self.sb.add_user('ZOË')  # composed, other case
+        m = self.sb.setup_match('One on One', ['Zoë', 'B'])
+        with self.assertRaises(B.SaltyBetError):
+            self.sb.setup_match('One on One', ['Zoë', 'zoë'])
+        self.assertEqual(m['wrestlers'], ['Zoë', 'B'])
+
+    def test_emoji_sequences_and_ordinary_names_are_allowed(self):
+        for good in ['\U0001F468‍\U0001F469‍\U0001F467',
+                     'AC/DC ü', 'José María', 'Kai Lee']:
+            with self.subTest(name=ascii(good)):
+                self.sb.add_user(good)
+        self.sb.close()
+        self.assertEqual(len(self.make().users), 5)
+
+    def test_unencodable_name_in_file_is_a_failed_load_not_a_drop(self):
+        # The file is kept as is, a copy is made and saving stays blocked.
+        content = ('{"Eric": %s, "Bad\\ud800": %s}' % (
+            json.dumps(record('Eric')),
+            json.dumps(record('Bad\ud800')))).encode('ascii')
+        self.sb.close()
+        with open(self.path, 'wb') as f:
+            f.write(content)
+        sb = self.make()
+        self.assertTrue(sb.load_failed)
+        self.assertIn('surrogate', sb.load_error)
+        self.assertEqual(sb.users, {})
+        with open(sb.corrupt_backup, 'rb') as f:
+            self.assertEqual(f.read(), content)
+        self.assertFalse(sb.save_users_to_file())
+        sb.add_user('Cara')
+        with open(self.path, 'rb') as f:
+            self.assertEqual(f.read(), content)
+
+    def test_existing_names_with_old_rules_still_load(self):
+        # Names saved by older versions that are valid text but would be
+        # refused today (not NFC, control characters) still load, so an
+        # existing file never becomes unloadable because of the new rules.
+        self.sb.close()
+        self.write({'Zoë': record('Zoë'),
+                    'line\nbreak': record('line\nbreak')})
+        sb = self.make()
+        self.assertFalse(sb.load_failed)
+        self.assertEqual(set(sb.users), {'Zoë', 'line\nbreak'})
+        with self.assertRaises(B.SaltyBetError):
+            sb.add_user('Zoë')  # same visible name
+
+
+class MigrationRaceTests(TempDirTest):
+    """N2: two first starts at once must not end up on different files."""
+
+    def setUp(self):
+        super().setUp()
+        self.target = os.path.join(self.dir, 'data', 'saltybet_users.json')
+        self.legacy = os.path.join(self.dir, 'legacy.json')
+        with open(self.legacy, 'w') as f:
+            json.dump({'Eric': record('Eric', 1310)}, f)
+        p1 = mock.patch.object(B, 'default_data_file',
+                               return_value=self.target)
+        p2 = mock.patch.object(B, 'legacy_data_files',
+                               return_value=[B.Path(self.legacy)])
+        p1.start()
+        p2.start()
+        self.addCleanup(p1.stop)
+        self.addCleanup(p2.stop)
+
+    def other_start(self):
+        """Start a second SaltyBet in another process; return what it got."""
+        code = ('import sys; sys.path.insert(0, %r); '
+                'sys.dont_write_bytecode = True\n'
+                'import pathlib, SaltyBet as B\n'
+                'B.default_data_file = lambda: %r\n'
+                'B.legacy_data_files = lambda: [pathlib.Path(%r)]\n'
+                'try:\n'
+                '    sb = B.SaltyBet()\n'
+                'except B.AlreadyRunningError:\n'
+                '    print("RESULT refused")\n'
+                'else:\n'
+                '    print("RESULT", sb.data_file)\n'
+                % (ROOT, self.target, self.legacy))
+        out = subprocess.run([sys.executable, '-c', code], check=True,
+                             capture_output=True, text=True).stdout
+        return [l for l in out.splitlines() if l.startswith('RESULT')][0][7:]
+
+    def test_second_start_during_migration_is_refused(self):
+        real_copy2 = shutil.copy2
+        seen = []
+
+        def copy_while_another_copy_starts(src, dst, *a, **kw):
+            seen.append(self.other_start())
+            return real_copy2(src, dst, *a, **kw)
+
+        with mock.patch.object(B.shutil, 'copy2',
+                               side_effect=copy_while_another_copy_starts):
+            sb = B.SaltyBet()
+        self.addCleanup(sb.close)
+        self.assertEqual(seen, ['refused'])
+        self.assertEqual(sb.data_file, self.target)
+        self.assertEqual(sb.migrated_from, self.legacy)
+        self.assertEqual(sb.users['Eric'].wrestlebucks, 1310)
+
+    def test_failed_copy_uses_target_if_it_exists_now(self):
+        def another_writer_finished_first(src, dst, *a, **kw):
+            os.makedirs(os.path.dirname(self.target), exist_ok=True)
+            with open(self.target, 'w') as f:
+                json.dump({'Eric': record('Eric', 1310)}, f)
+            raise FileNotFoundError(dst)
+
+        with mock.patch.object(B.shutil, 'copy2',
+                               side_effect=another_writer_finished_first):
+            sb = B.SaltyBet()
+        self.addCleanup(sb.close)
+        self.assertEqual(sb.data_file, self.target)
+        self.assertIn('Eric', sb.users)
+
+    def test_fallback_to_legacy_file_locks_it(self):
+        with mock.patch.object(B.shutil, 'copy2', side_effect=PermissionError):
+            sb = B.SaltyBet()
+        self.addCleanup(sb.close)
+        self.assertEqual(sb.data_file, self.legacy)
+        with self.assertRaises(B.AlreadyRunningError):
+            B.SaltyBet(data_file=self.legacy)
+        sb.close()
+        B.SaltyBet(data_file=self.legacy).close()
+
+    def test_unwritable_target_dir_uses_locked_legacy_file(self):
+        if os.geteuid() == 0:
+            self.skipTest('root ignores permissions')
+        parent = os.path.dirname(self.target)
+        os.makedirs(parent)
+        os.chmod(parent, 0o555)
+        self.addCleanup(os.chmod, parent, 0o755)
+        sb = B.SaltyBet()
+        self.addCleanup(sb.close)
+        self.assertEqual(sb.data_file, self.legacy)
+        self.assertIn('Eric', sb.users)
+        with self.assertRaises(B.AlreadyRunningError):
+            B.SaltyBet(data_file=self.legacy)
+
+    def test_save_never_uses_another_writers_temp_file(self):
+        # Temp names are unique: a fixed <file>.tmp could be written or
+        # moved into place by two writers at once.
+        self.write({'Eric': record('Eric')})
+        sb = B.SaltyBet(data_file=self.path, lock=False)
+        other_tmp = self.path + '.tmp'
+        with open(other_tmp, 'w') as f:
+            f.write('another writer')
+        sb.add_user('Cara')
+        with open(other_tmp) as f:
+            self.assertEqual(f.read(), 'another writer')
+        self.assertEqual(set(self.disk()), {'Eric', 'Cara'})
+        leftovers = [n for n in os.listdir(self.dir)
+                     if n.endswith('.tmp') and n != 'users.json.tmp']
+        self.assertEqual(leftovers, [])
+
+    def test_stale_temp_files_are_removed_under_the_lock(self):
+        self.write({'Eric': record('Eric')})
+        for name in ('users.json.tmp', 'users.json.ab12_xyz.tmp'):
+            with open(os.path.join(self.dir, name), 'w') as f:
+                f.write('{')
+        sb = self.make()
+        self.assertIn('Eric', sb.users)
+        self.assertEqual(sorted(n for n in os.listdir(self.dir)
+                                if n.endswith('.tmp')), [])
+
+
+class LockFileTests(TempDirTest):
+    """N4: never run without the single-instance lock."""
+
+    def setUp(self):
+        super().setUp()
+        if os.geteuid() == 0:
+            self.skipTest('root ignores permissions')
+        self.write({'Eric': record('Eric')})
+
+    def test_read_only_lock_file_still_locks(self):
+        open(self.path + '.lock', 'w').close()
+        os.chmod(self.path + '.lock', 0o444)
+        a = self.make()
+        self.assertIsNotNone(a._lock_file)
+        with self.assertRaises(B.AlreadyRunningError):
+            B.SaltyBet(data_file=self.path)
+        a.add_user('FromA')
+        a.close()
+        b = self.make()
+        self.assertIn('FromA', b.users)
+
+    def test_lock_file_that_cannot_be_repaired_is_locked_read_only(self):
+        open(self.path + '.lock', 'w').close()
+        os.chmod(self.path + '.lock', 0o444)
+        with mock.patch.object(B.os, 'chmod', side_effect=PermissionError):
+            a = self.make()
+            with self.assertRaises(B.AlreadyRunningError):
+                B.SaltyBet(data_file=self.path)
+        self.assertIsNotNone(a._lock_file)
+
+    def test_no_lock_file_possible_refuses_to_start(self):
+        os.chmod(self.dir, 0o555)
+        self.addCleanup(os.chmod, self.dir, 0o755)
+        before = self.disk()
+        with self.assertRaises(B.LockUnavailableError) as cm:
+            B.SaltyBet(data_file=self.path)
+        self.assertIn('lock file', str(cm.exception))
+        self.assertEqual(self.disk(), before)
+
+
+class SymlinkAndModeTests(TempDirTest):
+    """N5: saving keeps a symlinked data file a symlink, and its mode."""
+
+    def test_symlinked_data_file_stays_a_symlink(self):
+        real_dir = os.path.join(self.dir, 'synced')
+        os.makedirs(real_dir)
+        real = os.path.join(real_dir, 'real.json')
+        with open(real, 'w') as f:
+            json.dump({'Eric': record('Eric')}, f)
+        link = os.path.join(self.dir, 'link.json')
+        os.symlink(real, link)
+        sb = B.SaltyBet(data_file=link)
+        self.addCleanup(sb.close)
+        sb.add_user('Cara')
+        sb.add_user('Dee')
+        self.assertTrue(os.path.islink(link))
+        with open(real) as f:
+            self.assertEqual(set(json.load(f)), {'Eric', 'Cara', 'Dee'})
+        with open(real + '.bak') as f:  # .bak sits next to the real file
+            self.assertEqual(set(json.load(f)), {'Eric', 'Cara'})
+        self.assertEqual(sorted(os.listdir(real_dir)),
+                         ['real.json', 'real.json.bak'])
+
+    def test_file_mode_is_kept(self):
+        self.write({'Eric': record('Eric')})
+        os.chmod(self.path, 0o600)
+        sb = self.make()
+        sb.add_user('Cara')
+        self.assertEqual(stat.S_IMODE(os.stat(self.path).st_mode), 0o600)
+        os.chmod(self.path, 0o640)
+        sb.add_user('Dee')
+        self.assertEqual(stat.S_IMODE(os.stat(self.path).st_mode), 0o640)
+
+    def test_new_file_gets_the_usual_mode(self):
+        old = os.umask(0o022)
+        self.addCleanup(os.umask, old)
+        sb = self.make()
+        sb.add_user('Cara')
+        self.assertEqual(stat.S_IMODE(os.stat(self.path).st_mode), 0o644)
 
 
 if __name__ == '__main__':
