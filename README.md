@@ -38,7 +38,7 @@ Options:
 - `--no-browser`: don't open a browser (for headless runs and tests); open the printed URL yourself.
 - `--port N`: use another port. If the port is taken, a free one is picked and printed.
 
-The server only listens on this computer (`127.0.0.1`) and refuses requests for other host names and writes from other web sites.
+The server only listens on this computer (`127.0.0.1`) and refuses requests for other host names and writes from other web sites. Other web sites can't show it in a frame either.
 
 ### One copy at a time
 

@@ -30,6 +30,13 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 APP_ID = "saltybet"
 LOCAL_HOSTS = ("127.0.0.1", "localhost")
 
+# Sent with every response: no other page may show SaltyBet in a frame,
+# so it can't be tricked into clicking "Delete" or "Start over".
+SECURITY_HEADERS = {
+    "X-Frame-Options": "DENY",
+    "Content-Security-Policy": "frame-ancestors 'none'",
+}
+
 
 class NotReadyError(Exception):
     """The game could not be opened (e.g. another copy holds the lock)."""
@@ -214,6 +221,11 @@ def create_app(session: GameSession | None = None, data_file=None,
     async def local_only(request: Request, call_next):
         # Refuse other host names (DNS rebinding) and cross-site writes from
         # other web pages: this server is only for this computer's browser.
+        response = await local_checks(request, call_next)
+        response.headers.update(SECURITY_HEADERS)
+        return response
+
+    async def local_checks(request: Request, call_next):
         host = (request.headers.get("host") or "").rsplit(":", 1)[0]
         if host.strip("[]") not in hosts:
             return JSONResponse({"detail": "Unknown host."}, status_code=403)
@@ -251,11 +263,13 @@ def create_app(session: GameSession | None = None, data_file=None,
 
     @app.exception_handler(Exception)
     async def _unexpected(_request, exc: Exception):
+        # Runs outside local_only (Starlette's outermost error middleware),
+        # so the security headers are added here too.
         traceback.print_exception(type(exc), exc, exc.__traceback__)
         return JSONResponse(
             {"detail": f"Something went wrong: {type(exc).__name__}: {exc}. "
                        "The details were printed in the terminal."},
-            status_code=500)
+            status_code=500, headers=SECURITY_HEADERS)
 
     def reply(saved=None, **extra):
         out = {"state": session.snapshot(), "saved": saved}
