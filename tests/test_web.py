@@ -1,0 +1,462 @@
+"""API tests for the SaltyBet web service. Run with:  python -m unittest discover tests
+
+Needs the dev dependencies (pip install -e ".[dev]"). Every test works on a
+data file in a fresh temporary directory, never on a real data file.
+"""
+
+import json
+import os
+import shutil
+import socket
+import sys
+import tempfile
+import unittest
+import warnings
+from unittest import mock
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+
+import SaltyBet as B  # noqa: E402
+
+try:
+    with warnings.catch_warnings():
+        # Newer Starlette suggests httpx2 for its test client; httpx works.
+        warnings.filterwarnings("ignore", message="Using `httpx`")
+        from fastapi.testclient import TestClient
+    from saltybet_web import __main__ as web_main
+    from saltybet_web.app import GameSession, create_app
+except ImportError as e:  # dev dependencies not installed
+    TestClient = None
+    IMPORT_ERROR = e
+
+
+def record(name, bucks=1000, wins=0, losses=0):
+    return {'name': name, 'wrestlebucks': bucks, 'wins': wins,
+            'losses': losses}
+
+
+@unittest.skipIf(TestClient is None, "web dependencies not installed "
+                 "(pip install -e '.[dev]')")
+class WebTest(unittest.TestCase):
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix='saltybet_web_test_')
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.path = os.path.join(self.dir, 'users.json')
+
+    def write(self, content):
+        if isinstance(content, (dict, list)):
+            content = json.dumps(content)
+        with open(self.path, 'w', encoding='utf-8') as f:
+            f.write(content)
+
+    def disk(self):
+        with open(self.path, encoding='utf-8') as f:
+            return json.load(f)
+
+    def client(self, session=None):
+        if session is None:
+            session = GameSession(data_file=self.path)
+        self.session = session
+        self.addCleanup(session.close)
+        c = TestClient(create_app(session=session), base_url='http://127.0.0.1')
+        c.__enter__()
+        self.addCleanup(c.__exit__, None, None, None)
+        return c
+
+    def users(self, state):
+        return {u['name']: u for u in state['users']}
+
+    def ok(self, response):
+        self.assertEqual(response.status_code, 200, response.text)
+        return response.json()
+
+    def error(self, response, status=400):
+        self.assertEqual(response.status_code, status, response.text)
+        return response.json()['detail']
+
+
+class UserApiTests(WebTest):
+
+    def setUp(self):
+        super().setUp()
+        self.write({'Eric': record('Eric', 1310, 3, 2)})
+        self.c = self.client()
+
+    def test_state_has_users_stats_and_status(self):
+        s = self.ok(self.c.get('/api/state'))
+        eric = self.users(s)['Eric']
+        self.assertEqual((eric['wrestlebucks'], eric['wins'], eric['losses']),
+                         (1310, 3, 2))
+        self.assertEqual(eric['win_rate'], 60.0)
+        self.assertIsNone(eric['bet'])
+        self.assertIsNone(eric['delete_blocked'])
+        self.assertEqual(eric['stakes'],
+                         {'quarter': 327, 'half': 655, 'all_in': 1310})
+        st = s['status']
+        self.assertTrue(st['ready'])
+        self.assertTrue(st['saving_enabled'])
+        self.assertEqual(st['data_file'], self.path)
+        self.assertIsNone(s['match'])
+        self.assertEqual(s['match_types'], B.MATCH_TYPES)
+        self.assertEqual(self.ok(self.c.get('/api/users')), s['users'])
+
+    def test_add_user_saves(self):
+        out = self.ok(self.c.post('/api/users', json={'name': '  Cara  '}))
+        self.assertEqual(out['name'], 'Cara')
+        self.assertTrue(out['saved'])
+        self.assertEqual(self.users(out['state'])['Cara']['wrestlebucks'], 1000)
+        self.assertIn('Cara', self.disk())
+
+    def test_add_user_rejected(self):
+        self.assertIn('already exists',
+                      self.error(self.c.post('/api/users', json={'name': 'eric'})))
+        self.assertIn('enter a user name',
+                      self.error(self.c.post('/api/users', json={'name': ' '})))
+        self.assertIn('at most', self.error(
+            self.c.post('/api/users', json={'name': 'x' * 31})))
+        self.error(self.c.post('/api/users', json={}))
+        self.assertEqual(list(self.disk()), ['Eric'])
+
+    def test_delete_user(self):
+        self.ok(self.c.post('/api/users', json={'name': 'AC/DC ü'}))
+        out = self.ok(self.c.delete('/api/users/AC%2FDC%20%C3%BC'))
+        self.assertTrue(out['saved'])
+        self.assertNotIn('AC/DC ü', self.users(out['state']))
+        self.assertEqual(list(self.disk()), ['Eric'])
+
+    def test_delete_unknown_user(self):
+        self.assertIn('not found', self.error(self.c.delete('/api/users/Nobody')))
+
+    def test_delete_with_open_bet_refused(self):
+        self.ok(self.c.post('/api/match', json={'type': 'One on One',
+                                                'wrestlers': ['A', 'B']}))
+        s = self.ok(self.c.put('/api/bets/Eric',
+                               json={'wrestler': 'A', 'amount': 10}))['state']
+        self.assertIn('open bet', self.users(s)['Eric']['delete_blocked'])
+        self.assertIn('open bet', self.error(self.c.delete('/api/users/Eric')))
+        self.assertIn('Eric', self.disk())
+        # After withdrawing the bet the user can be deleted.
+        self.ok(self.c.delete('/api/bets/Eric'))
+        self.ok(self.c.delete('/api/users/Eric'))
+
+    def test_save_failure_is_reported(self):
+        with mock.patch.object(B.os, 'replace', side_effect=OSError('disk full')):
+            out = self.ok(self.c.post('/api/users', json={'name': 'Cara'}))
+        self.assertFalse(out['saved'])
+        self.assertIn('disk full', out['save_error'])
+        self.assertIn('disk full', out['state']['status']['last_save_error'])
+        with mock.patch.object(B.os, 'replace', side_effect=OSError('disk full')):
+            out = self.ok(self.c.delete('/api/users/Cara'))
+        self.assertFalse(out['saved'])
+        self.assertIn('Cara', self.users(out['state']))  # put back
+
+
+class MatchApiTests(WebTest):
+
+    def setUp(self):
+        super().setUp()
+        self.write({'Eric': record('Eric', 1000), 'Adam': record('Adam', 100)})
+        self.c = self.client()
+
+    def setup_match(self, kind='Triple Threat', wrestlers=('A', 'B', 'C')):
+        return self.ok(self.c.post('/api/match', json={
+            'type': kind, 'wrestlers': list(wrestlers)}))['state']
+
+    def bet(self, name, wrestler, amount):
+        return self.c.put(f'/api/bets/{name}',
+                          json={'wrestler': wrestler, 'amount': amount})
+
+    def test_setup_validation(self):
+        self.assertIn('Unknown match type', self.error(self.c.post(
+            '/api/match', json={'type': 'Ladder', 'wrestlers': ['A', 'B']})))
+        self.assertIn('needs 3', self.error(self.c.post(
+            '/api/match', json={'type': 'Triple Threat', 'wrestlers': ['A', 'B']})))
+        self.assertIn('unique', self.error(self.c.post(
+            '/api/match', json={'type': 'One on One', 'wrestlers': ['A', 'a']})))
+        self.assertIn('filled', self.error(self.c.post(
+            '/api/match', json={'type': 'One on One', 'wrestlers': ['A', ' ']})))
+        s = self.setup_match()
+        self.assertEqual(s['match'], {'type': 'Triple Threat',
+                                      'wrestlers': ['A', 'B', 'C'],
+                                      'bets': 0, 'pot': 0})
+
+    def test_setup_refused_while_bets_open(self):
+        self.setup_match()
+        self.ok(self.bet('Eric', 'A', 10))
+        self.assertIn('Bets are open', self.error(self.c.post(
+            '/api/match', json={'type': 'One on One', 'wrestlers': ['X', 'Y']})))
+
+    def test_place_change_and_withdraw_bet(self):
+        self.setup_match()
+        s = self.ok(self.bet('Eric', 'A', 250))['state']
+        self.assertEqual(self.users(s)['Eric']['bet'], {'wrestler': 'A', 'amount': 250})
+        s = self.ok(self.bet('Eric', 'C', 500))['state']
+        self.assertEqual(self.users(s)['Eric']['bet'], {'wrestler': 'C', 'amount': 500})
+        self.assertEqual(s['match']['pot'], 500)
+        self.assertEqual(self.users(s)['Eric']['wrestlebucks'], 1000)
+        s = self.ok(self.c.delete('/api/bets/Eric'))['state']
+        self.assertIsNone(self.users(s)['Eric']['bet'])
+        self.assertIn('no bet', self.error(self.c.delete('/api/bets/Eric')))
+
+    def test_bet_validation(self):
+        self.assertIn('No match', self.error(self.bet('Eric', 'A', 10)))
+        self.setup_match()
+        self.assertIn('whole number', self.error(self.bet('Eric', 'A', '10')))
+        self.assertIn('whole number', self.error(self.bet('Eric', 'A', 10.5)))
+        self.assertIn('whole number', self.error(self.bet('Eric', 'A', True)))
+        self.assertIn('positive', self.error(self.bet('Eric', 'A', 0)))
+        self.assertIn('Insufficient', self.error(self.bet('Adam', 'A', 101)))
+        self.assertIn('not in the current match', self.error(self.bet('Eric', 'Z', 1)))
+        self.assertIn('not found', self.error(self.bet('Nobody', 'A', 1)))
+        self.ok(self.bet('Eric', 'A', 100))
+        # A rejected change keeps the old bet.
+        out = self.c.put('/api/bets/Eric', json={'wrestler': 'A', 'amount': 5000})
+        self.error(out)
+        self.assertEqual(self.users(out.json()['state'])['Eric']['bet'],
+                         {'wrestler': 'A', 'amount': 100})
+
+    def test_resolve_pays_out_and_hands_out(self):
+        self.setup_match()
+        self.ok(self.bet('Eric', 'A', 250))
+        self.ok(self.bet('Adam', 'B', 100))  # all in
+        with mock.patch.object(self.session.game, 'rng') as rng:
+            rng.randint.return_value = 42
+            out = self.ok(self.c.post('/api/match/resolve', json={'winner': 'A'}))
+        self.assertTrue(out['saved'])
+        s = out['state']
+        self.assertIsNone(s['match'])
+        r = s['last_result']
+        self.assertEqual(r['kind'], 'resolved')
+        self.assertEqual(r['winner'], 'A')
+        self.assertEqual(r['match']['wrestlers'], ['A', 'B', 'C'])
+        by_user = {x['user']: x for x in r['results']}
+        self.assertEqual((by_user['Eric']['won'], by_user['Eric']['payout'],
+                          by_user['Eric']['net'], by_user['Eric']['balance']),
+                         (True, 500, 250, 1250))
+        self.assertEqual((by_user['Adam']['won'], by_user['Adam']['balance']),
+                         (False, 0))
+        self.assertEqual(r['refills'], [{'user': 'Adam', 'amount': 42,
+                                         'balance': 42}])
+        disk = self.disk()
+        self.assertEqual(disk['Eric'], record('Eric', 1250, 1, 0))
+        self.assertEqual(disk['Adam'], record('Adam', 42, 0, 1))
+
+    def test_resolve_errors(self):
+        self.assertIn('No match', self.error(
+            self.c.post('/api/match/resolve', json={'winner': 'A'})))
+        self.setup_match()
+        self.assertIn('select a winner', self.error(
+            self.c.post('/api/match/resolve', json={'winner': 'Z'})))
+
+    def test_resolve_save_failure_is_reported(self):
+        self.setup_match()
+        self.ok(self.bet('Eric', 'A', 10))
+        with mock.patch.object(B.os, 'replace', side_effect=OSError('ro')):
+            out = self.ok(self.c.post('/api/match/resolve', json={'winner': 'A'}))
+        self.assertFalse(out['saved'])
+        self.assertIn('ro', out['save_error'])
+
+    def test_cancel_moves_no_money(self):
+        self.assertIn('No match', self.error(self.c.post('/api/match/cancel')))
+        self.setup_match()
+        self.ok(self.bet('Eric', 'A', 1000))
+        s = self.ok(self.c.post('/api/match/cancel'))['state']
+        self.assertIsNone(s['match'])
+        self.assertEqual(s['last_result'], {
+            'kind': 'cancelled', 'bets': 1,
+            'match': {'type': 'Triple Threat', 'wrestlers': ['A', 'B', 'C']}})
+        self.assertEqual(self.users(s)['Eric']['wrestlebucks'], 1000)
+        self.assertEqual(self.disk()['Eric'], record('Eric', 1000))
+
+
+class StartupApiTests(WebTest):
+
+    def test_corrupt_file_and_start_over(self):
+        self.write('{"Eric": ')
+        c = self.client()
+        st = self.ok(c.get('/api/state'))['status']
+        self.assertTrue(st['ready'])
+        self.assertTrue(st['load_failed'])
+        self.assertFalse(st['saving_enabled'])
+        self.assertIn('Invalid JSON', st['load_error'])
+        self.assertTrue(st['can_start_over'])
+        self.assertTrue(os.path.exists(st['corrupt_backup']))
+        self.assertIn('Confirm', self.error(
+            c.post('/api/session/start-over', json={})))
+        out = self.ok(c.post('/api/users', json={'name': 'Cara'}))
+        self.assertFalse(out['saved'])
+        with open(self.path) as f:
+            self.assertEqual(f.read(), '{"Eric": ')
+        st = self.ok(c.post('/api/session/start-over',
+                            json={'confirm': True}))['state']['status']
+        self.assertFalse(st['load_failed'])
+        self.assertTrue(st['saving_enabled'])
+        self.ok(c.post('/api/users', json={'name': 'Cara'}))
+        self.assertEqual(list(self.disk()), ['Cara'])
+
+    def test_corrupt_file_without_backup_refuses_start_over(self):
+        self.write('{"Eric": ')
+        with mock.patch.object(B.SaltyBet, '_backup_corrupt_file',
+                               return_value=None):
+            c = self.client()
+        st = self.ok(c.get('/api/state'))['status']
+        self.assertTrue(st['load_failed'])
+        self.assertFalse(st['can_start_over'])
+        self.assertIn('could NOT be made', self.error(c.post(
+            '/api/session/start-over', json={'confirm': True})))
+        self.assertTrue(self.ok(c.get('/api/state'))['status']['load_failed'])
+        with open(self.path) as f:
+            self.assertEqual(f.read(), '{"Eric": ')
+
+    def test_lock_held_by_another_copy(self):
+        self.write({'Eric': record('Eric')})
+        other = B.SaltyBet(data_file=self.path)
+        self.addCleanup(other.close)
+        c = self.client()
+        s = self.ok(c.get('/api/state'))
+        self.assertFalse(s['status']['ready'])
+        self.assertIn('already running', s['status']['lock_error'])
+        self.assertEqual(s['status']['data_file'], self.path)
+        self.assertEqual(s['users'], [])
+        for method, url, body in (
+                ('post', '/api/users', {'name': 'X'}),
+                ('post', '/api/match', {'type': 'One on One', 'wrestlers': ['A', 'B']}),
+                ('put', '/api/bets/Eric', {'wrestler': 'A', 'amount': 1}),
+                ('post', '/api/match/resolve', {'winner': 'A'}),
+                ('post', '/api/match/cancel', None),
+                ('delete', '/api/users/Eric', None),
+                ('get', '/api/users', None)):
+            kw = {'json': body} if body is not None else {}
+            self.assertIn('already running', self.error(
+                c.request(method.upper(), url, **kw), status=503))
+        self.assertFalse(self.ok(c.post('/api/session/retry'))['state']
+                         ['status']['ready'])
+        other.close()
+        s = self.ok(c.post('/api/session/retry'))['state']
+        self.assertTrue(s['status']['ready'])
+        self.assertIsNone(s['status']['lock_error'])
+        self.assertIn('Eric', self.users(s))
+
+    def test_server_holds_lock_until_closed(self):
+        self.write({'Eric': record('Eric')})
+        session = GameSession(data_file=self.path)
+        with self.assertRaises(B.AlreadyRunningError):
+            B.SaltyBet(data_file=self.path)
+        with TestClient(create_app(session=session), base_url='http://127.0.0.1') as c:
+            self.ok(c.post('/api/match', json={'type': 'One on One',
+                                               'wrestlers': ['A', 'B']}))
+            self.ok(c.put('/api/bets/Eric', json={'wrestler': 'A', 'amount': 5}))
+        session.close()
+        session.close()  # safe twice
+        B.SaltyBet(data_file=self.path).close()
+        self.assertEqual(self.disk()['Eric'], record('Eric'))
+
+    def test_app_owned_session_closes_with_app(self):
+        self.write({'Eric': record('Eric')})
+        app = create_app(data_file=self.path)
+        with TestClient(app, base_url='http://127.0.0.1') as c:
+            self.ok(c.get('/api/state'))
+        B.SaltyBet(data_file=self.path).close()
+
+    def test_startup_refill_is_reported(self):
+        self.write({'Eric': record('Eric', 0)})
+        c = self.client()
+        st = self.ok(c.get('/api/state'))['status']
+        [refill] = st['startup_refills']
+        self.assertEqual(refill['user'], 'Eric')
+        self.assertTrue(10 <= refill['amount'] <= 1000)
+        self.assertEqual(self.disk()['Eric']['wrestlebucks'], refill['amount'])
+
+    def test_startup_save_failure_is_reported(self):
+        self.write({'Eric': record('Eric', 0)})
+        with mock.patch.object(B.os, 'replace', side_effect=OSError('ro')):
+            c = self.client()
+        st = self.ok(c.get('/api/state'))['status']
+        self.assertIn('ro', st['last_save_error'])
+
+    def test_unexpected_startup_error_is_reported(self):
+        def broken(**kw):
+            raise RuntimeError('boom')
+        c = self.client(GameSession(data_file=self.path, factory=broken))
+        st = self.ok(c.get('/api/state'))['status']
+        self.assertFalse(st['ready'])
+        self.assertIn('boom', st['startup_error'])
+        self.assertIn('boom', self.error(c.post('/api/users', json={'name': 'X'}),
+                                         status=503))
+
+
+class ServingTests(WebTest):
+
+    def setUp(self):
+        super().setUp()
+        self.c = self.client()
+
+    def test_index_and_static(self):
+        r = self.c.get('/')
+        self.assertEqual(r.status_code, 200)
+        self.assertIn('/static/app.js', r.text)
+        for name in ('app.js', 'style.css', 'themes.css'):
+            self.assertEqual(self.c.get(f'/static/{name}').status_code, 200)
+
+    def test_health(self):
+        h = self.ok(self.c.get('/api/health'))
+        self.assertEqual((h['app'], h['data_file'], h['ready']),
+                         ('saltybet', self.path, True))
+
+    def test_other_hosts_and_cross_site_writes_refused(self):
+        self.assertEqual(self.c.get('/api/state', headers={'host': 'evil.example'})
+                         .status_code, 403)
+        r = self.c.post('/api/users', json={'name': 'X'},
+                        headers={'origin': 'http://evil.example'})
+        self.assertEqual(r.status_code, 403)
+        self.ok(self.c.post('/api/users', json={'name': 'X'},
+                            headers={'origin': 'http://127.0.0.1'}))
+        local = TestClient(self.c.app, base_url='http://localhost:8765')
+        self.assertEqual(local.get('/api/health').status_code, 200)
+
+
+@unittest.skipIf(TestClient is None, "web dependencies not installed")
+class LauncherTests(unittest.TestCase):
+
+    def test_bind_falls_back_to_a_free_port(self):
+        taken = web_main.bind(0)
+        self.addCleanup(taken.close)
+        port = taken.getsockname()[1]
+        with mock.patch('builtins.print'):
+            sock = web_main.bind(port)
+        self.addCleanup(sock.close)
+        self.assertNotEqual(sock.getsockname()[1], port)
+        self.assertEqual(sock.getsockname()[0], '127.0.0.1')
+
+    def test_no_running_instance(self):
+        s = socket.socket()
+        s.bind(('127.0.0.1', 0))
+        port = s.getsockname()[1]
+        s.close()
+        self.assertIsNone(web_main.running_instance(port, '/x'))
+
+    def test_second_launch_opens_the_running_copy(self):
+        d = tempfile.mkdtemp(prefix='saltybet_web_test_')
+        self.addCleanup(shutil.rmtree, d, True)
+        path = os.path.join(d, 'users.json')
+        other = B.SaltyBet(data_file=path)
+        self.addCleanup(other.close)
+        url = 'http://127.0.0.1:8765/'
+        with mock.patch.dict(os.environ, {'SALTYBET_DATA_FILE': path}), \
+                mock.patch.object(web_main, 'running_instance',
+                                  return_value=url) as probe, \
+                mock.patch.object(web_main.webbrowser, 'open') as wb, \
+                mock.patch.object(web_main, 'bind') as bind, \
+                mock.patch('builtins.print'):
+            self.assertEqual(web_main.main(['--no-browser']), 0)
+            wb.assert_not_called()
+            self.assertEqual(web_main.main([]), 0)
+            wb.assert_called_once_with(url)
+        probe.assert_called_with(8765, path)
+        bind.assert_not_called()
+
+
+if __name__ == '__main__':
+    unittest.main()
