@@ -14,16 +14,17 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 import SaltyBet as backend
-from SaltyBet import (MATCH_TYPES, MAX_BALANCE, MAX_NAME_LENGTH,
-                      AlreadyRunningError, LockUnavailableError, SaltyBet,
-                      SaltyBetError)
+from SaltyBet import (MATCH_TYPES, MAX_BALANCE, MAX_HISTORY_PAGE,
+                      MAX_NAME_LENGTH, AlreadyRunningError,
+                      LockUnavailableError, SaltyBet, SaltyBetError,
+                      clean_name)
 
 from . import __version__
 
@@ -33,6 +34,12 @@ LOCAL_HOSTS = ("127.0.0.1", "localhost")
 
 # Sent with every response: no other page may show SaltyBet in a frame,
 # so it can't be tricked into clicking "Delete" or "Start over".
+# Shown with the leaderboard: net profit is worked out from the match
+# history, which only exists from the version that added it.
+NET_PROFIT_NOTE = ("Net profit only counts matches recorded since match "
+                   "history started. WrestleBucks, wins, losses and win rate "
+                   "are all time.")
+
 SECURITY_HEADERS = {
     "X-Frame-Options": "DENY",
     "Content-Security-Policy": "frame-ancestors 'none'",
@@ -106,10 +113,13 @@ class GameSession:
         return self.open()
 
     def close(self):
-        """Call off open bets (no money was taken) and release the lock."""
+        """Call off open bets (no money was taken) and release the lock.
+
+        Not logged as a no contest: the match just never finished.
+        """
         with self.lock:
             if self.game is not None:
-                self.game.cancel_match()
+                self.game.cancel_match(record=False)
                 self.game.close()
                 self.game = None
 
@@ -138,6 +148,7 @@ class GameSession:
             "last_save_error": g.last_save_error if g else None,
             "migrated_from": self.migrated_from,
             "startup_refills": self.startup_refills,
+            "history": g.history.status() if g else None,
         }
 
     def snapshot(self):
@@ -202,6 +213,13 @@ class Winner(BaseModel):
 
 class StartOver(BaseModel):
     confirm: bool = False
+
+
+def filter_name(value, what):
+    """A history filter name cleaned like every other name, or None."""
+    if value is None or not value.strip():
+        return None
+    return clean_name(value, f"Please enter a {what} name to filter by.")
 
 
 # ---------------------------------------------------------------------- app
@@ -286,6 +304,14 @@ def create_app(session: GameSession | None = None, data_file=None,
             out["save_error"] = session.game.last_save_error
         out.update(extra)
         return out
+
+    def history_reply(saved, g):
+        # The users file was saved (or not) on its own; this only says
+        # whether the match made it into the history file.
+        extra = {"history_saved": g.last_history_saved}
+        if g.last_history_saved is False:
+            extra["history_error"] = g.history.last_save_error
+        return reply(saved, **extra)
 
     # ------------------------------------------------------------ status
 
@@ -374,7 +400,7 @@ def create_app(session: GameSession | None = None, data_file=None,
                 "results": outcome["results"],
                 "refills": refill_dicts(outcome["refills"]),
             }
-            return reply(outcome["saved"])
+            return history_reply(outcome["saved"], g)
 
     @app.post("/api/match/cancel")
     def cancel():
@@ -386,7 +412,56 @@ def create_app(session: GameSession | None = None, data_file=None,
             cancelled = g.cancel_match()
             session.last_result = {"kind": "cancelled", "match": match,
                                    "bets": len(cancelled)}
-            return reply()
+            return history_reply(None, g)
+
+    # ------------------------------------------ leaderboard and history
+
+    @app.get("/api/leaderboard")
+    def leaderboard(order: str = "wrestlebucks"):
+        with session.lock:
+            g = session.require_game()
+            history = g.history.status()
+            return {
+                "order": order,
+                "rows": g.leaderboard(order),
+                "orders": list(g.LEADERBOARD_ORDERS),
+                "net_profit_note": NET_PROFIT_NOTE,
+                "net_profit_since": history["since"],
+                "history": history,
+            }
+
+    @app.get("/api/history")
+    def history(limit: int = Query(20, ge=1, le=MAX_HISTORY_PAGE),
+                before: int | None = Query(None, ge=1),
+                user: str | None = Query(None, max_length=200),
+                wrestler: str | None = Query(None, max_length=200)):
+        with session.lock:
+            g = session.require_game()
+            user = filter_name(user, "user")
+            wrestler = filter_name(wrestler, "wrestler")
+            page = g.history.page(limit=limit, before=before, user=user,
+                                  wrestler=wrestler)
+            return {
+                **page,
+                "filters": {"user": user, "wrestler": wrestler},
+                "names": g.history.names(),
+                # Who is still a player (others are shown as deleted).
+                "players": list(g.users),
+                "history": g.history.status(),
+            }
+
+    @app.post("/api/history/start-over")
+    def history_start_over(body: StartOver):
+        with session.lock:
+            g = session.require_game()
+            if not body.confirm:
+                raise SaltyBetError("Confirm that you want to start a new "
+                                    "match history.")
+            saved = g.history.start_over()
+            extra = {"history_saved": saved}
+            if not saved:
+                extra["history_error"] = g.history.last_save_error
+            return reply(**extra)
 
     # ---------------------------------------------------------- frontend
 
