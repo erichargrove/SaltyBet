@@ -7,9 +7,11 @@ Each user starts with $1000 (WrestleBucks) and can bet on wrestling matches.
 import json
 import os
 import random
+import re
 import shutil
 import stat
 import sys
+import tempfile
 import time
 import unicodedata
 from pathlib import Path
@@ -155,6 +157,20 @@ def name_key(name):
     return unicodedata.normalize('NFC', name.casefold())
 
 
+def _current_umask():
+    """The process umask (the mode bits new files don't get)."""
+    try:
+        with open('/proc/self/status', encoding='ascii') as f:
+            for line in f:
+                if line.startswith('Umask:'):
+                    return int(line.split()[1], 8)
+    except (OSError, ValueError):
+        pass
+    mask = os.umask(0o022)
+    os.umask(mask)
+    return mask
+
+
 def _is_count(value):
     """True for a non-negative int (bool is rejected even though it is an int)."""
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
@@ -269,17 +285,93 @@ class SaltyBet:
 
         # Path an older data file was copied from on first start, if any.
         self.migrated_from = None
-        self._lock_file = None
+        self._lock_files = []
+        try:
+            self._open(data_file, lock)
+        except BaseException:
+            self.close()
+            raise
 
+    def _open(self, data_file, lock):
+        """Pick the data file, lock it, migrate old data and load it."""
         if data_file is None:
             self.data_file = default_data_file()
-            self._migrate_legacy_file()
+            if lock:
+                # Lock the target before migrating, so two first starts at
+                # once can't both migrate (and end up on different files).
+                try:
+                    self._acquire_lock()
+                except LockUnavailableError:
+                    old = self._legacy_fallback()
+                    if old is None:
+                        raise
+                    # The target location can't even hold a lock file, so
+                    # it can't hold the data either: use the old file.
+                    print(f"Can't use {self.data_file}; using {old} directly.")
+                    self.data_file = str(old)
+                    self._acquire_lock()
+                else:
+                    self._migrate_legacy_file()
+            else:
+                self._migrate_legacy_file()
         else:
             self.data_file = str(data_file)
-
-        if lock:
-            self._acquire_lock()
+            if lock:
+                self._acquire_lock()
+        if self._lock_files:
+            self._remove_stale_temp_files()
         self.load_users_from_file()
+
+    @property
+    def _lock_file(self):
+        """The main lock (on the data file this instance started with)."""
+        return self._lock_files[0] if self._lock_files else None
+
+    def _legacy_fallback(self):
+        """The old file to use when the fixed location is unusable, or None."""
+        if os.path.exists(self.data_file):
+            return None
+        for old in legacy_data_files():
+            if old.is_file():
+                return old
+        return None
+
+    @staticmethod
+    def _temp_name_pattern(data_path):
+        """Matches the temp files saves and migration create for data_path."""
+        return re.compile(re.escape(data_path.name)
+                          + r'(\.[A-Za-z0-9_]+)?\.tmp')
+
+    @staticmethod
+    def _make_temp_file(data_path):
+        """Create a new, uniquely named temp file next to data_path.
+
+        A unique name means two writers can never write to or move each
+        other's temp file. Returns ``(fd, Path)``.
+        """
+        fd, tmp = tempfile.mkstemp(dir=data_path.parent,
+                                   prefix=data_path.name + '.', suffix='.tmp')
+        return fd, Path(tmp)
+
+    def _remove_stale_temp_files(self):
+        """Delete temp files left by a killed save or migration.
+
+        Only called while holding the lock: every writer holds it, so any
+        temp file that exists now belongs to nobody. Temp files never hold
+        the only copy of anything; the data file is replaced atomically.
+        """
+        data_path = Path(os.path.realpath(self.data_file))
+        pattern = self._temp_name_pattern(data_path)
+        try:
+            names = os.listdir(data_path.parent)
+        except OSError:
+            return
+        for name in names:
+            if pattern.fullmatch(name):
+                try:
+                    os.unlink(data_path.parent / name)
+                except OSError:
+                    pass
 
     def _migrate_legacy_file(self):
         """On first start, copy data written by an older version.
@@ -290,20 +382,23 @@ class SaltyBet:
         (the old file is left in place). If the copy fails, keep using the
         old file rather than silently starting fresh.
 
-        The copy goes to ``<data_file>.tmp``, is fsynced and only then moved
-        onto the data file with os.replace, so an interrupted copy never
-        leaves a partial data file (which would make the exists() check
-        skip migration on every later start).
+        Runs while holding the lock on the target, so only one instance can
+        migrate. The copy goes to a uniquely named temp file, is fsynced and
+        only then moved onto the data file with os.replace, so an
+        interrupted copy never leaves a partial data file (which would make
+        the exists() check skip migration on every later start).
         """
         if os.path.exists(self.data_file):
             return
         data_path = Path(os.path.realpath(self.data_file))
-        tmp_path = data_path.with_name(data_path.name + '.tmp')
         for old in legacy_data_files():
             if not old.is_file():
                 continue
+            tmp_path = None
             try:
                 data_path.parent.mkdir(parents=True, exist_ok=True)
+                fd, tmp_path = self._make_temp_file(data_path)
+                os.close(fd)
                 shutil.copy2(old, tmp_path)
                 with open(tmp_path, 'r+b') as f:
                     f.flush()
@@ -311,15 +406,25 @@ class SaltyBet:
                 os.replace(tmp_path, data_path)
                 self._fsync_dir(data_path.parent)
             except BaseException as e:
-                try:
-                    tmp_path.unlink()
-                except OSError:
-                    pass
+                if tmp_path is not None:
+                    try:
+                        tmp_path.unlink()
+                    except OSError:
+                        pass
                 if not isinstance(e, Exception):
                     raise  # KeyboardInterrupt etc.: retried on next start.
+                if os.path.exists(self.data_file):
+                    # Someone else's copy finished: that is the data now.
+                    print(f"Could not copy {old} to {self.data_file}: {e}. "
+                          f"It exists now, so it is used.")
+                    return
                 print(f"Could not copy {old} to {self.data_file}: {e}. "
                       f"Using {old} directly.")
                 self.data_file = str(old)
+                if self._lock_files:
+                    # Also lock the old file, so nothing else can use it
+                    # unlocked while this instance does.
+                    self._acquire_lock()
                 return
             self.migrated_from = str(old)
             print(f"Copied existing user data from {old} to {self.data_file}")
@@ -349,7 +454,7 @@ class SaltyBet:
             raise AlreadyRunningError(
                 f"SaltyBet is already running with the data file "
                 f"{self.data_file}. Close the other copy first.") from None
-        self._lock_file = f
+        self._lock_files.append(f)
 
     @staticmethod
     def _open_lock_file(lock_path):
@@ -385,19 +490,18 @@ class SaltyBet:
             f"and the lock file can be written to, then try again.")
 
     def close(self):
-        """Release the data file lock. Safe to call more than once."""
-        f, self._lock_file = self._lock_file, None
-        if f is None:
-            return
-        try:
-            if fcntl:
-                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
-            else:
-                f.seek(0)
-                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
-        except OSError:
-            pass
-        f.close()
+        """Release the data file lock(s). Safe to call more than once."""
+        files, self._lock_files = self._lock_files, []
+        for f in reversed(files):
+            try:
+                if fcntl:
+                    fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+                else:
+                    f.seek(0)
+                    msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+            f.close()
 
     def __enter__(self):
         return self
@@ -426,28 +530,32 @@ class SaltyBet:
         # Write next to the real file: if the data file is a symlink, the
         # file it points to is replaced and the link is kept.
         data_path = Path(os.path.realpath(self.data_file))
-        tmp_path = data_path.with_name(data_path.name + '.tmp')
+        tmp_path = None
         try:
             data_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(tmp_path, 'w', encoding='utf-8') as f:
+            fd, tmp_path = self._make_temp_file(data_path)
+            with open(fd, 'w', encoding='utf-8') as f:
                 json.dump(users_data, f, indent=2)
                 f.flush()
                 os.fsync(f.fileno())
             if data_path.exists():
-                # Keep the data file's permissions.
+                # Keep the data file's permissions (mkstemp makes it 0600).
                 shutil.copymode(data_path, tmp_path)
                 try:
                     shutil.copy2(data_path,
                                  data_path.with_name(data_path.name + '.bak'))
                 except OSError:
                     pass  # The backup is best effort; the save still is atomic.
+            else:
+                os.chmod(tmp_path, 0o666 & ~_current_umask())
             os.replace(tmp_path, data_path)
             self._fsync_dir(data_path.parent)
         except BaseException as e:
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
             if not isinstance(e, Exception):
                 raise  # KeyboardInterrupt etc.: the real file is untouched.
             self.last_save_error = f"Could not save to {self.data_file}: {e}"

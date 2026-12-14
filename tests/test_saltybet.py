@@ -957,6 +957,124 @@ class NameValidationTests(TempDirTest):
             sb.add_user('Zoë')  # same visible name
 
 
+class MigrationRaceTests(TempDirTest):
+    """N2: two first starts at once must not end up on different files."""
+
+    def setUp(self):
+        super().setUp()
+        self.target = os.path.join(self.dir, 'data', 'saltybet_users.json')
+        self.legacy = os.path.join(self.dir, 'legacy.json')
+        with open(self.legacy, 'w') as f:
+            json.dump({'Eric': record('Eric', 1310)}, f)
+        p1 = mock.patch.object(B, 'default_data_file',
+                               return_value=self.target)
+        p2 = mock.patch.object(B, 'legacy_data_files',
+                               return_value=[B.Path(self.legacy)])
+        p1.start()
+        p2.start()
+        self.addCleanup(p1.stop)
+        self.addCleanup(p2.stop)
+
+    def other_start(self):
+        """Start a second SaltyBet in another process; return what it got."""
+        code = ('import sys; sys.path.insert(0, %r); '
+                'sys.dont_write_bytecode = True\n'
+                'import pathlib, SaltyBet as B\n'
+                'B.default_data_file = lambda: %r\n'
+                'B.legacy_data_files = lambda: [pathlib.Path(%r)]\n'
+                'try:\n'
+                '    sb = B.SaltyBet()\n'
+                'except B.AlreadyRunningError:\n'
+                '    print("RESULT refused")\n'
+                'else:\n'
+                '    print("RESULT", sb.data_file)\n'
+                % (ROOT, self.target, self.legacy))
+        out = subprocess.run([sys.executable, '-c', code], check=True,
+                             capture_output=True, text=True).stdout
+        return [l for l in out.splitlines() if l.startswith('RESULT')][0][7:]
+
+    def test_second_start_during_migration_is_refused(self):
+        real_copy2 = shutil.copy2
+        seen = []
+
+        def copy_while_another_copy_starts(src, dst, *a, **kw):
+            seen.append(self.other_start())
+            return real_copy2(src, dst, *a, **kw)
+
+        with mock.patch.object(B.shutil, 'copy2',
+                               side_effect=copy_while_another_copy_starts):
+            sb = B.SaltyBet()
+        self.addCleanup(sb.close)
+        self.assertEqual(seen, ['refused'])
+        self.assertEqual(sb.data_file, self.target)
+        self.assertEqual(sb.migrated_from, self.legacy)
+        self.assertEqual(sb.users['Eric'].wrestlebucks, 1310)
+
+    def test_failed_copy_uses_target_if_it_exists_now(self):
+        def another_writer_finished_first(src, dst, *a, **kw):
+            os.makedirs(os.path.dirname(self.target), exist_ok=True)
+            with open(self.target, 'w') as f:
+                json.dump({'Eric': record('Eric', 1310)}, f)
+            raise FileNotFoundError(dst)
+
+        with mock.patch.object(B.shutil, 'copy2',
+                               side_effect=another_writer_finished_first):
+            sb = B.SaltyBet()
+        self.addCleanup(sb.close)
+        self.assertEqual(sb.data_file, self.target)
+        self.assertIn('Eric', sb.users)
+
+    def test_fallback_to_legacy_file_locks_it(self):
+        with mock.patch.object(B.shutil, 'copy2', side_effect=PermissionError):
+            sb = B.SaltyBet()
+        self.addCleanup(sb.close)
+        self.assertEqual(sb.data_file, self.legacy)
+        with self.assertRaises(B.AlreadyRunningError):
+            B.SaltyBet(data_file=self.legacy)
+        sb.close()
+        B.SaltyBet(data_file=self.legacy).close()
+
+    def test_unwritable_target_dir_uses_locked_legacy_file(self):
+        if os.geteuid() == 0:
+            self.skipTest('root ignores permissions')
+        parent = os.path.dirname(self.target)
+        os.makedirs(parent)
+        os.chmod(parent, 0o555)
+        self.addCleanup(os.chmod, parent, 0o755)
+        sb = B.SaltyBet()
+        self.addCleanup(sb.close)
+        self.assertEqual(sb.data_file, self.legacy)
+        self.assertIn('Eric', sb.users)
+        with self.assertRaises(B.AlreadyRunningError):
+            B.SaltyBet(data_file=self.legacy)
+
+    def test_save_never_uses_another_writers_temp_file(self):
+        # Temp names are unique: a fixed <file>.tmp could be written or
+        # moved into place by two writers at once.
+        self.write({'Eric': record('Eric')})
+        sb = B.SaltyBet(data_file=self.path, lock=False)
+        other_tmp = self.path + '.tmp'
+        with open(other_tmp, 'w') as f:
+            f.write('another writer')
+        sb.add_user('Cara')
+        with open(other_tmp) as f:
+            self.assertEqual(f.read(), 'another writer')
+        self.assertEqual(set(self.disk()), {'Eric', 'Cara'})
+        leftovers = [n for n in os.listdir(self.dir)
+                     if n.endswith('.tmp') and n != 'users.json.tmp']
+        self.assertEqual(leftovers, [])
+
+    def test_stale_temp_files_are_removed_under_the_lock(self):
+        self.write({'Eric': record('Eric')})
+        for name in ('users.json.tmp', 'users.json.ab12_xyz.tmp'):
+            with open(os.path.join(self.dir, name), 'w') as f:
+                f.write('{')
+        sb = self.make()
+        self.assertIn('Eric', sb.users)
+        self.assertEqual(sorted(n for n in os.listdir(self.dir)
+                                if n.endswith('.tmp')), [])
+
+
 class LockFileTests(TempDirTest):
     """N4: never run without the single-instance lock."""
 

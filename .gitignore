@@ -2,6 +2,7 @@
 # saltybet_users.json itself is tracked; ignore only its sidecar files.
 saltybet_users.json.bak
 saltybet_users.json.tmp
+saltybet_users.json.*.tmp
 saltybet_users.json.lock
 saltybet_users.json.corrupt-*
 temp_saltybet_users.json*
