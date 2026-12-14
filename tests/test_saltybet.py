@@ -8,6 +8,7 @@ import glob
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -954,6 +955,47 @@ class NameValidationTests(TempDirTest):
         self.assertEqual(set(sb.users), {'Zoë', 'line\nbreak'})
         with self.assertRaises(B.SaltyBetError):
             sb.add_user('Zoë')  # same visible name
+
+
+class SymlinkAndModeTests(TempDirTest):
+    """N5: saving keeps a symlinked data file a symlink, and its mode."""
+
+    def test_symlinked_data_file_stays_a_symlink(self):
+        real_dir = os.path.join(self.dir, 'synced')
+        os.makedirs(real_dir)
+        real = os.path.join(real_dir, 'real.json')
+        with open(real, 'w') as f:
+            json.dump({'Eric': record('Eric')}, f)
+        link = os.path.join(self.dir, 'link.json')
+        os.symlink(real, link)
+        sb = B.SaltyBet(data_file=link)
+        self.addCleanup(sb.close)
+        sb.add_user('Cara')
+        sb.add_user('Dee')
+        self.assertTrue(os.path.islink(link))
+        with open(real) as f:
+            self.assertEqual(set(json.load(f)), {'Eric', 'Cara', 'Dee'})
+        with open(real + '.bak') as f:  # .bak sits next to the real file
+            self.assertEqual(set(json.load(f)), {'Eric', 'Cara'})
+        self.assertEqual(sorted(os.listdir(real_dir)),
+                         ['real.json', 'real.json.bak'])
+
+    def test_file_mode_is_kept(self):
+        self.write({'Eric': record('Eric')})
+        os.chmod(self.path, 0o600)
+        sb = self.make()
+        sb.add_user('Cara')
+        self.assertEqual(stat.S_IMODE(os.stat(self.path).st_mode), 0o600)
+        os.chmod(self.path, 0o640)
+        sb.add_user('Dee')
+        self.assertEqual(stat.S_IMODE(os.stat(self.path).st_mode), 0o640)
+
+    def test_new_file_gets_the_usual_mode(self):
+        old = os.umask(0o022)
+        self.addCleanup(os.umask, old)
+        sb = self.make()
+        sb.add_user('Cara')
+        self.assertEqual(stat.S_IMODE(os.stat(self.path).st_mode), 0o644)
 
 
 if __name__ == '__main__':

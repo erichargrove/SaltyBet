@@ -289,7 +289,7 @@ class SaltyBet:
         """
         if os.path.exists(self.data_file):
             return
-        data_path = Path(self.data_file)
+        data_path = Path(os.path.realpath(self.data_file))
         tmp_path = data_path.with_name(data_path.name + '.tmp')
         for old in legacy_data_files():
             if not old.is_file():
@@ -385,7 +385,9 @@ class SaltyBet:
             return False
 
         users_data = {name: user.to_dict() for name, user in self.users.items()}
-        data_path = Path(self.data_file)
+        # Write next to the real file: if the data file is a symlink, the
+        # file it points to is replaced and the link is kept.
+        data_path = Path(os.path.realpath(self.data_file))
         tmp_path = data_path.with_name(data_path.name + '.tmp')
         try:
             data_path.parent.mkdir(parents=True, exist_ok=True)
@@ -394,6 +396,8 @@ class SaltyBet:
                 f.flush()
                 os.fsync(f.fileno())
             if data_path.exists():
+                # Keep the data file's permissions.
+                shutil.copymode(data_path, tmp_path)
                 try:
                     shutil.copy2(data_path,
                                  data_path.with_name(data_path.name + '.bak'))
