@@ -40,6 +40,8 @@ p { margin: 4px 0; }
 .brand { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; }
 .logo { font-size: 26px; filter: drop-shadow(0 4px 10px color-mix(in srgb, var(--warn) 40%, transparent)); }
 .brand h1 { margin: 0; font-size: 26px; font-weight: 800; letter-spacing: -.5px; }
+/* Quick repeated clicks here toggle edit mode; don't select the text. */
+.logo, .brand h1 { user-select: none; -webkit-user-select: none; }
 .brand h1 span {
   background: linear-gradient(90deg, var(--accent), var(--accent-2));
   -webkit-background-clip: text; background-clip: text; color: transparent;
@@ -247,6 +249,25 @@ h3 { font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacin
 .player:hover .meter { background: var(--border); }
 .meter span { display: block; height: 100%; border-radius: 4px; background: linear-gradient(90deg, var(--accent), var(--good)); }
 .money { min-width: 64px; text-align: right; font-weight: 800; font-variant-numeric: tabular-nums; font-size: 16px; }
+/* Edit mode: the balance becomes a button, then an input. */
+.banner.edit { border-color: var(--warn); border-width: 2px;
+  background: color-mix(in srgb, var(--warn) 14%, var(--surface)); }
+.banner.edit > .banner-text > strong { color: var(--warn); }
+body.edit-mode .roster { outline: 2px dashed color-mix(in srgb, var(--warn) 60%, transparent); outline-offset: 3px; }
+button.money.editable {
+  background: none; border: 1px dashed color-mix(in srgb, var(--warn) 70%, transparent); border-radius: 8px;
+  padding: 2px 8px; cursor: text;
+}
+button.money.editable:hover { background: color-mix(in srgb, var(--warn) 14%, transparent); }
+button.money.editable:focus-visible { outline: 2px solid var(--warn); outline-offset: 2px; }
+button.money.locked { border-style: solid; border-color: var(--border); color: var(--muted); cursor: not-allowed; }
+input.money-input {
+  width: 120px; text-align: right; font-weight: 800; font-variant-numeric: tabular-nums; font-size: 16px;
+  background: var(--surface-2); border: 2px solid var(--warn); border-radius: 8px; padding: 2px 8px; outline: none;
+}
+.balance-note { grid-column: 1 / -1; display: flex; gap: 4px 12px; flex-wrap: wrap; justify-content: flex-end;
+  font-size: 13px; text-align: right; overflow-wrap: anywhere; }
+.balance-note.bad span:first-child { color: var(--bad); font-weight: 600; }
 .confirm-del { grid-column: 1 / -1; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; justify-content: flex-end; }
 .confirm-del span { flex: 1 1 auto; font-weight: 600; color: var(--bad); overflow-wrap: anywhere; }
 .add-user { display: flex; gap: 8px; border-top: 1px solid var(--border); padding-top: 14px; }

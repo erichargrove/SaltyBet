@@ -153,6 +153,105 @@ class UserApiTests(WebTest):
         self.assertIn('Cara', self.users(out['state']))  # put back
 
 
+class BalanceApiTests(WebTest):
+
+    def setUp(self):
+        super().setUp()
+        self.write({'Eric': record('Eric', 1310, 3, 2), 'Adam': record('Adam')})
+        self.c = self.client()
+
+    def test_state_says_who_can_be_edited(self):
+        s = self.ok(self.c.get('/api/state'))
+        self.assertIsNone(self.users(s)['Eric']['balance_blocked'])
+        self.assertEqual(s['max_balance'], B.MAX_BALANCE)
+
+    def test_set_balance_saves_and_survives_reload(self):
+        out = self.ok(self.c.put('/api/balances/Eric', json={'amount': 250}))
+        self.assertTrue(out['saved'])
+        self.assertEqual(out['name'], 'Eric')
+        eric = self.users(out['state'])['Eric']
+        self.assertEqual((eric['wrestlebucks'], eric['wins'], eric['losses']),
+                         (250, 3, 2))
+        self.assertEqual(eric['stakes']['all_in'], 250)
+        self.assertEqual(self.disk()['Eric'], record('Eric', 250, 3, 2))
+        # A fresh server on the same file sees the new balance.
+        self.session.close()
+        c2 = self.client()
+        self.assertEqual(
+            self.users(self.ok(c2.get('/api/state')))['Eric']['wrestlebucks'],
+            250)
+
+    def test_name_with_slash_and_unicode(self):
+        self.ok(self.c.post('/api/users', json={'name': 'AC/DC ü'}))
+        out = self.ok(self.c.put('/api/balances/AC%2FDC%20%C3%BC',
+                                 json={'amount': 5}))
+        self.assertEqual(self.users(out['state'])['AC/DC ü']['wrestlebucks'], 5)
+
+    def test_bad_amounts_refused(self):
+        for bad in [-1, 1.5, 100.0, '100', 'lots', None, True, [],
+                    B.MAX_BALANCE + 1]:
+            with self.subTest(amount=bad):
+                detail = self.error(self.c.put('/api/balances/Eric',
+                                               json={'amount': bad}))
+                self.assertRegex(detail, 'whole number|negative|at most')
+        self.assertIn('negative', self.error(
+            self.c.put('/api/balances/Eric', json={'amount': -5})))
+        self.assertIn('1,000,000,000', self.error(
+            self.c.put('/api/balances/Eric', json={'amount': 10 ** 12})))
+        self.error(self.c.put('/api/balances/Eric', json={}))
+        self.error(self.c.put('/api/balances/Eric', content=b'not json',
+                              headers={'content-type': 'application/json'}))
+        self.assertEqual(self.disk()['Eric']['wrestlebucks'], 1310)
+
+    def test_unknown_user(self):
+        self.assertIn('not found', self.error(
+            self.c.put('/api/balances/Nobody', json={'amount': 5})))
+        self.assertNotIn('Nobody', self.disk())
+
+    def test_open_bet_refused(self):
+        self.ok(self.c.post('/api/match', json={'type': 'One on One',
+                                                'wrestlers': ['A', 'B']}))
+        s = self.ok(self.c.put('/api/bets/Eric',
+                               json={'wrestler': 'A', 'amount': 10}))['state']
+        self.assertIn('open bet', self.users(s)['Eric']['balance_blocked'])
+        self.assertIsNone(self.users(s)['Adam']['balance_blocked'])
+        self.assertIn('open bet', self.error(
+            self.c.put('/api/balances/Eric', json={'amount': 5})))
+        self.assertEqual(self.disk()['Eric']['wrestlebucks'], 1310)
+        self.ok(self.c.put('/api/balances/Adam', json={'amount': 5}))
+        self.ok(self.c.post('/api/match/cancel'))
+        self.ok(self.c.put('/api/balances/Eric', json={'amount': 5}))
+        self.assertEqual(self.disk()['Eric']['wrestlebucks'], 5)
+
+    def test_save_failure_restores_balance(self):
+        with mock.patch.object(B.os, 'replace', side_effect=OSError('disk full')):
+            out = self.ok(self.c.put('/api/balances/Eric', json={'amount': 1}))
+        self.assertFalse(out['saved'])
+        self.assertIn('disk full', out['save_error'])
+        self.assertEqual(self.users(out['state'])['Eric']['wrestlebucks'], 1310)
+
+    def test_refused_while_saving_is_blocked(self):
+        self.session.close()
+        self.write('{"Eric": ')
+        c = self.client()
+        s = self.ok(c.get('/api/state'))
+        self.assertTrue(s['status']['load_failed'])
+        self.session.game.users = {'Eric': B.User('Eric')}
+        self.assertIn('saving is disabled', self.error(
+            c.put('/api/balances/Eric', json={'amount': 5})))
+        with open(self.path) as f:
+            self.assertEqual(f.read(), '{"Eric": ')
+
+    def test_cross_site_and_other_hosts_refused(self):
+        r = self.c.put('/api/balances/Eric', json={'amount': 5},
+                       headers={'origin': 'http://evil.example'})
+        self.assertEqual(r.status_code, 403)
+        r = self.c.put('/api/balances/Eric', json={'amount': 5},
+                       headers={'host': 'evil.example'})
+        self.assertEqual(r.status_code, 403)
+        self.assertEqual(self.disk()['Eric']['wrestlebucks'], 1310)
+
+
 class MatchApiTests(WebTest):
 
     def setUp(self):

@@ -463,6 +463,119 @@ class DeleteUserTests(TempDirTest):
         self.assertIn('Cara', self.disk())
 
 
+class SetBalanceTests(TempDirTest):
+
+    def setUp(self):
+        super().setUp()
+        self.write({'Eric': record('Eric', 500, 2, 1), 'Cara': record('Cara'),
+                    'Bob': record('Bob', 42)})
+        self.sb = self.make()
+
+    def test_set_balance_saves_and_persists(self):
+        self.assertTrue(self.sb.set_balance('Eric', 12345))
+        self.assertEqual(self.sb.users['Eric'].wrestlebucks, 12345)
+        # Only the balance changes; the record keeps its wins and losses.
+        self.assertEqual(self.disk()['Eric'], record('Eric', 12345, 2, 1))
+        self.sb.close()
+        sb = self.make()
+        self.assertEqual(sb.users['Eric'].wrestlebucks, 12345)
+        self.assertEqual((sb.users['Eric'].wins, sb.users['Eric'].losses),
+                         (2, 1))
+
+    def test_bounds(self):
+        self.assertTrue(self.sb.set_balance('Bob', B.MAX_BALANCE))
+        self.assertEqual(self.disk()['Bob']['wrestlebucks'], B.MAX_BALANCE)
+        self.assertEqual(B.MAX_BALANCE, 1_000_000_000)
+
+    def test_bad_amounts_are_refused(self):
+        cases = [(-1, 'negative'), (-1000, 'negative'),
+                 (B.MAX_BALANCE + 1, 'at most'), (10 ** 30, 'at most'),
+                 (12.5, 'whole number'), (100.0, 'whole number'),
+                 ('100', 'whole number'), ('abc', 'whole number'),
+                 (None, 'whole number'), (True, 'whole number'),
+                 (float('nan'), 'whole number')]
+        for bad, message in cases:
+            with self.subTest(amount=bad):
+                with mock.patch.object(self.sb, 'save_users_to_file') as save:
+                    with self.assertRaisesRegex(B.SaltyBetError, message):
+                        self.sb.set_balance('Eric', bad)
+                save.assert_not_called()
+        self.assertEqual(self.sb.users['Eric'].wrestlebucks, 500)
+        self.assertEqual(self.disk()['Eric']['wrestlebucks'], 500)
+
+    def test_unknown_user_is_refused(self):
+        for bad in ['Nobody', 'eric', ' Eric', '', None]:
+            with self.subTest(name=bad):
+                with self.assertRaisesRegex(B.SaltyBetError, 'not found'):
+                    self.sb.set_balance(bad, 10)
+        self.assertEqual(set(self.disk()), {'Eric', 'Cara', 'Bob'})
+
+    def test_open_bet_is_refused_until_match_ends(self):
+        self.sb.setup_match('One on One', ['A', 'B'])
+        self.sb.place_bet('Bob', 'A', 40)
+        self.assertRegex(self.sb.can_set_balance('Bob'), 'open bet')
+        with mock.patch.object(self.sb, 'save_users_to_file') as save:
+            with self.assertRaisesRegex(B.SaltyBetError, 'open bet'):
+                self.sb.set_balance('Bob', 5)
+        save.assert_not_called()
+        self.assertEqual(self.sb.users['Bob'].wrestlebucks, 42)
+        # Users without a bet on the same match can still be edited.
+        self.assertIsNone(self.sb.can_set_balance('Cara'))
+        self.assertTrue(self.sb.set_balance('Cara', 7))
+        # Once the match is resolved (or cancelled), Bob can be edited.
+        self.sb.resolve_match('A')
+        self.assertIsNone(self.sb.can_set_balance('Bob'))
+        self.assertTrue(self.sb.set_balance('Bob', 5))
+        self.sb.setup_match('One on One', ['A', 'B'])
+        self.sb.place_bet('Bob', 'A', 5)
+        self.sb.cancel_match()
+        self.assertTrue(self.sb.set_balance('Bob', 6))
+        self.assertEqual(self.disk()['Bob']['wrestlebucks'], 6)
+
+    def test_refused_while_saving_is_blocked(self):
+        self.write('{"Eric": ')  # truncated JSON
+        self.sb.close()
+        sb = self.make()
+        self.assertTrue(sb.load_failed)
+        sb.users = {'Eric': B.User('Eric')}  # pretend something is in memory
+        self.assertRegex(sb.can_set_balance('Eric'), 'saving is disabled')
+        with self.assertRaisesRegex(B.SaltyBetError, 'saving is disabled'):
+            sb.set_balance('Eric', 5)
+        self.assertEqual(sb.users['Eric'].wrestlebucks, 1000)
+        with open(self.path) as f:
+            self.assertEqual(f.read(), '{"Eric": ')
+
+    def test_save_failure_restores_balance(self):
+        with mock.patch.object(B.os, 'replace', side_effect=OSError('ro')):
+            saved = self.sb.set_balance('Eric', 9999)
+        self.assertFalse(saved)
+        self.assertIn('ro', self.sb.last_save_error)
+        self.assertEqual(self.sb.users['Eric'].wrestlebucks, 500)
+        self.assertEqual(self.disk()['Eric']['wrestlebucks'], 500)
+
+    def test_zero_balance_gets_hand_out_at_next_match_result(self):
+        # Setting 0 is kept as is; the usual bankruptcy rule then applies.
+        self.sb.rng = FixedRng(77)
+        self.assertTrue(self.sb.set_balance('Bob', 0))
+        self.assertEqual(self.disk()['Bob']['wrestlebucks'], 0)
+        self.assertEqual(self.sb.quick_stakes('Bob')['all_in'], 0)
+        self.sb.setup_match('One on One', ['A', 'B'])
+        with self.assertRaisesRegex(B.SaltyBetError, 'Insufficient'):
+            self.sb.place_bet('Bob', 'A', 1)
+        outcome = self.sb.resolve_match('A')
+        self.assertEqual(outcome['refills'], [('Bob', 77, 77)])
+        self.assertEqual(self.disk()['Bob']['wrestlebucks'], 77)
+
+    def test_zero_balance_gets_hand_out_at_next_start(self):
+        self.assertTrue(self.sb.set_balance('Bob', 0))
+        self.sb.close()
+        sb = self.make()
+        sb.rng = FixedRng(55)
+        refills, saved = sb.startup_refill()
+        self.assertEqual(refills, [('Bob', 55, 55)])
+        self.assertTrue(saved)
+
+
 class LockTests(TempDirTest):
     """B6: a second instance on the same file must not overwrite the first."""
 

@@ -76,6 +76,12 @@ const ui = {
   setupNames: [],             // wrestler names typed in setup (kept for rematches)
   dismissed: new Set(),       // banner keys closed by the user
   busy: false,
+  // Hidden edit mode (5 quick clicks on the logo/title). Never persisted, so
+  // a reload always turns it off.
+  editMode: false,
+  editBalance: null,          // user whose balance input is open
+  balanceDraft: "",           // what was typed in that input
+  balanceNote: null,          // {name, text}: inline message under a player
 };
 let flashTimer = null;
 
@@ -115,6 +121,8 @@ function setState(state) {
   for (const n of Object.keys(drafts)) if (!names.has(n) || !S.match) delete drafts[n];
   if (S.match) for (const u of S.users) if (u.bet) drafts[u.name] = { ...u.bet };
   if (ui.confirmDelete && !names.has(ui.confirmDelete)) ui.confirmDelete = null;
+  if (ui.editBalance && !names.has(ui.editBalance)) ui.editBalance = null;
+  if (ui.balanceNote && !names.has(ui.balanceNote.name)) ui.balanceNote = null;
   if (!S.match) ui.editingMatch = false;
   render();
 }
@@ -133,6 +141,123 @@ function setupThemes() {
     document.documentElement.dataset.theme = select.value;
     try { localStorage.setItem(THEME_KEY, select.value); } catch { /* ignore */ }
   });
+}
+
+// ---------------------------------------------------------------- edit mode
+
+const EDIT_CLICKS = 5;        // clicks on the logo/title that toggle edit mode
+const EDIT_CLICK_GAP = 2000;  // ms allowed between one click and the next
+
+function setupEditToggle() {
+  let count = 0;
+  let last = 0;
+  const onClick = () => {
+    const now = Date.now();
+    count = now - last <= EDIT_CLICK_GAP ? count + 1 : 1;
+    last = now;
+    if (count >= EDIT_CLICKS) {
+      count = 0;
+      setEditMode(!ui.editMode);
+    }
+  };
+  for (const el of document.querySelectorAll(".brand .logo, .brand h1")) el.addEventListener("click", onClick);
+}
+
+function setEditMode(on) {
+  ui.editMode = on;
+  ui.editBalance = null;
+  ui.balanceDraft = "";
+  ui.balanceNote = null;
+  document.body.classList.toggle("edit-mode", on);
+  if (S) render();
+}
+
+function startBalanceEdit(u) {
+  if (u.balance_blocked) {
+    ui.editBalance = null;
+    ui.balanceNote = { name: u.name, text: u.balance_blocked };
+    render();
+    return;
+  }
+  ui.editBalance = u.name;
+  ui.balanceDraft = String(u.wrestlebucks);
+  ui.balanceNote = null;
+  render();
+  const input = document.querySelector(`[data-key="${CSS.escape(`bal:${u.name}`)}"]`);
+  if (input) { input.focus(); input.select(); }
+}
+
+function cancelBalanceEdit() {
+  ui.editBalance = null;
+  ui.balanceNote = null;
+  render();
+}
+
+async function saveBalance(name) {
+  if (ui.busy) return;
+  const raw = ui.balanceDraft.trim().replace(/[$,\s_]/g, "");
+  if (!/^[0-9]+$/.test(raw)) {
+    ui.balanceNote = { name, text: "Please enter a whole number of WrestleBucks, 0 or more." };
+    render();
+    return;
+  }
+  const amount = Number(raw);
+  if (amount > S.max_balance) {
+    ui.balanceNote = { name, text: `WrestleBucks can be at most ${fmt(S.max_balance)}.` };
+    render();
+    return;
+  }
+  ui.busy = true;
+  document.body.classList.add("busy");
+  try {
+    const out = await api("PUT", `/api/balances/${enc(name)}`, { amount });
+    ui.editBalance = null;
+    ui.balanceNote = null;
+    setState(out.state);
+    if (out.saved === false) flash(`Not saved! ${out.save_error || ""}`, "error");
+    else flash(amount === 0
+      ? `${name} now has ${bucks(0)}. They get a bankruptcy hand-out after the next match.`
+      : `${name} now has ${bucks(amount)}.`);
+  } catch (e) {
+    ui.balanceNote = { name, text: e.message };
+    if (e.state) setState(e.state); else render();
+  } finally {
+    ui.busy = false;
+    document.body.classList.remove("busy");
+  }
+}
+
+function renderMoney(u) {
+  if (!ui.editMode) return h("div", { class: "money" }, bucks(u.wrestlebucks));
+  if (ui.editBalance === u.name) {
+    return h("input", {
+      type: "text", inputmode: "numeric", class: "money-input", value: ui.balanceDraft,
+      "aria-label": `${u.name}'s WrestleBucks (Enter saves, Esc cancels)`, "data-key": `bal:${u.name}`,
+      autocomplete: "off", maxlength: 20,
+      oninput: (e) => { ui.balanceDraft = e.target.value; },
+      onkeydown: (e) => {
+        if (e.key === "Enter") { e.preventDefault(); saveBalance(u.name); }
+        else if (e.key === "Escape") { e.preventDefault(); cancelBalanceEdit(); }
+      },
+    });
+  }
+  const blocked = !!u.balance_blocked;
+  return h("button", {
+    type: "button", class: `money editable${blocked ? " locked" : ""}`, "data-key": `money:${u.name}`,
+    title: blocked ? u.balance_blocked : `Change ${u.name}'s WrestleBucks`,
+    "aria-label": `${u.name}: ${bucks(u.wrestlebucks)}. ${blocked ? "Can't be changed right now." : "Click to change."}`,
+    "aria-disabled": blocked ? "true" : null,
+    onclick: () => startBalanceEdit(u),
+  }, bucks(u.wrestlebucks));
+}
+
+function renderBalanceNote(u) {
+  const note = ui.balanceNote && ui.balanceNote.name === u.name ? ui.balanceNote.text : null;
+  const editing = ui.editMode && ui.editBalance === u.name;
+  if (!note && !editing) return null;
+  return h("div", { class: `balance-note${note ? " bad" : ""}`, role: note ? "alert" : null },
+    note ? h("span", {}, note) : null,
+    editing ? h("span", { class: "muted" }, "Enter saves · Esc cancels") : null);
 }
 
 // ------------------------------------------------------------------- render
@@ -186,6 +311,12 @@ function banner(key, kind, title, body, actions = [], dismissable = true) {
 function renderBanners() {
   const st = S.status;
   const out = [];
+  if (ui.editMode) {
+    out.push(banner("edit-mode", "edit", "✏️ Edit mode", [
+      h("p", {}, "Click a player's WrestleBucks in the roster to change it. Enter saves, Esc cancels."),
+      h("p", { class: "muted" }, "Players with an open bet can't be changed until the match is resolved or cancelled. Edit mode turns off when the page is reloaded."),
+    ], [h("button", { class: "btn small", onclick: () => setEditMode(false) }, "Turn off")], false));
+  }
   if (st.ready && st.load_failed) {
     const body = [
       h("p", {}, "The data file could not be loaded:"),
@@ -295,7 +426,7 @@ function renderRoster() {
           games ? `${u.wins}W – ${u.losses}L · ${u.win_rate}%` : "No bets yet"),
         h("div", { class: "meter", "aria-hidden": "true" },
           h("span", { style: `width:${Math.max(2, (u.wrestlebucks / richest) * 100)}%` }))),
-      h("div", { class: "money" }, bucks(u.wrestlebucks)),
+      renderMoney(u),
       confirming
         ? h("div", { class: "confirm-del" },
             h("span", {}, `Delete ${u.name} (${bucks(u.wrestlebucks)})?`),
@@ -314,6 +445,7 @@ function renderRoster() {
               ui.confirmDelete = u.name; render();
             },
           }, TRASH_ICON()),
+      renderBalanceNote(u),
     ));
   }
   card.append(list, form);
@@ -551,4 +683,5 @@ async function load() {
 }
 
 setupThemes();
+setupEditToggle();
 load();
