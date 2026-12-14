@@ -42,7 +42,7 @@ The server only listens on this computer (`127.0.0.1`) and refuses requests for 
 
 ### One copy at a time
 
-Only one copy of SaltyBet can use a data file at a time: the running server holds `saltybet_users.json.lock` until it stops. If you start SaltyBet again while it is running, it just opens the running copy in your browser. If another copy holds the lock some other way (for example on another port), the page says so and offers **Try again** once the other copy is closed.
+Only one copy of SaltyBet can use a data file at a time: the running server holds `saltybet_users.json.lock` until it stops. If you start SaltyBet again while it is running, it just opens the running copy in your browser. If another copy holds the lock some other way (for example on another port), the page says so and offers **Try again** once the other copy is closed. If the lock file can't be created (for example the folder is read-only), SaltyBet doesn't open the data file at all and says so, rather than running without the lock.
 
 ## Data storage
 

@@ -373,18 +373,23 @@ function refillLine(r) {
 function renderBlocked() {
   const st = S.status;
   const locked = !!st.lock_error;
+  const noLock = !locked && !!st.lock_unavailable;
   return h("section", { class: "card blocked" },
-    h("div", { class: "blocked-icon", "aria-hidden": "true" }, locked ? "🔒" : "⚠️"),
-    h("h2", {}, locked ? "SaltyBet is already running" : "SaltyBet could not start"),
+    h("div", { class: "blocked-icon", "aria-hidden": "true" }, locked || noLock ? "🔒" : "⚠️"),
+    h("h2", {}, locked ? "SaltyBet is already running"
+      : noLock ? "SaltyBet can't lock its data file" : "SaltyBet could not start"),
     h("p", {}, locked
       ? "Another copy of SaltyBet is using this data file. Only one copy can use it at a time, so the two don't overwrite each other's changes."
-      : "The data file could not be opened."),
+      : noLock
+        ? "SaltyBet uses a lock file to make sure only one copy uses the data file at a time. It could not be created, so nothing is loaded or saved: running without it could lose changes."
+        : "The data file could not be opened."),
     h("p", { class: "detail" }, st.lock_error || st.startup_error),
     h("p", {}, "Data file: ", h("code", {}, st.data_file)),
     locked ? h("p", { class: "muted" }, "Close the other copy (another SaltyBet window or terminal), then try again.") : null,
+    noLock ? h("p", { class: "muted" }, "Make sure the folder of the data file (and the .lock file in it) can be written to, then try again.") : null,
     h("button", { class: "btn primary", onclick: () => act("POST", "/api/session/retry", undefined,
       (o) => o.state.status.ready ? "Data file opened." : null).then((o) => {
-        if (o && !o.state.status.ready) flash("Still in use by another copy.", "error");
+        if (o && !o.state.status.ready) flash(locked ? "Still in use by another copy." : "Still can't open the data file.", "error");
       }) }, "Try again"),
   );
 }

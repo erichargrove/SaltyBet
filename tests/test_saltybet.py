@@ -957,6 +957,46 @@ class NameValidationTests(TempDirTest):
             sb.add_user('Zoë')  # same visible name
 
 
+class LockFileTests(TempDirTest):
+    """N4: never run without the single-instance lock."""
+
+    def setUp(self):
+        super().setUp()
+        if os.geteuid() == 0:
+            self.skipTest('root ignores permissions')
+        self.write({'Eric': record('Eric')})
+
+    def test_read_only_lock_file_still_locks(self):
+        open(self.path + '.lock', 'w').close()
+        os.chmod(self.path + '.lock', 0o444)
+        a = self.make()
+        self.assertIsNotNone(a._lock_file)
+        with self.assertRaises(B.AlreadyRunningError):
+            B.SaltyBet(data_file=self.path)
+        a.add_user('FromA')
+        a.close()
+        b = self.make()
+        self.assertIn('FromA', b.users)
+
+    def test_lock_file_that_cannot_be_repaired_is_locked_read_only(self):
+        open(self.path + '.lock', 'w').close()
+        os.chmod(self.path + '.lock', 0o444)
+        with mock.patch.object(B.os, 'chmod', side_effect=PermissionError):
+            a = self.make()
+            with self.assertRaises(B.AlreadyRunningError):
+                B.SaltyBet(data_file=self.path)
+        self.assertIsNotNone(a._lock_file)
+
+    def test_no_lock_file_possible_refuses_to_start(self):
+        os.chmod(self.dir, 0o555)
+        self.addCleanup(os.chmod, self.dir, 0o755)
+        before = self.disk()
+        with self.assertRaises(B.LockUnavailableError) as cm:
+            B.SaltyBet(data_file=self.path)
+        self.assertIn('lock file', str(cm.exception))
+        self.assertEqual(self.disk(), before)
+
+
 class SymlinkAndModeTests(TempDirTest):
     """N5: saving keeps a symlinked data file a symlink, and its mode."""
 

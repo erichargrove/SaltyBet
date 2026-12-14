@@ -8,6 +8,7 @@ import json
 import os
 import random
 import shutil
+import stat
 import sys
 import time
 import unicodedata
@@ -50,6 +51,13 @@ class SaltyBetError(Exception):
 class AlreadyRunningError(SaltyBetError):
     """Another SaltyBet instance is already using the same data file."""
 
+
+class LockUnavailableError(SaltyBetError):
+    """The data file lock could not be created, so it is not safe to run.
+
+    Without the lock a second copy could open the same file and the two
+    would overwrite each other's changes, so SaltyBet refuses to start.
+    """
 
 
 def default_data_file():
@@ -323,16 +331,13 @@ class SaltyBet:
         Two running instances would each overwrite the other's changes, so
         a second instance on the same data file is refused. The OS drops the
         lock when the process exits, even after a crash.
+
+        Never runs unlocked: if the lock file can't be opened (for example
+        it was made read-only), its permissions are repaired; if it still
+        can't be opened, LockUnavailableError is raised.
         """
         lock_path = f"{self.data_file}.lock"
-        try:
-            Path(lock_path).parent.mkdir(parents=True, exist_ok=True)
-            f = open(lock_path, 'a+')
-        except OSError as e:
-            # Can't even create the lock file (read-only location). Saving
-            # will fail too and say so; reading still works.
-            print(f"Could not create lock file {lock_path}: {e}")
-            return
+        f = self._open_lock_file(lock_path)
         try:
             if fcntl:
                 fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -345,6 +350,39 @@ class SaltyBet:
                 f"SaltyBet is already running with the data file "
                 f"{self.data_file}. Close the other copy first.") from None
         self._lock_file = f
+
+    @staticmethod
+    def _open_lock_file(lock_path):
+        """Open (creating if needed) the lock file, or raise LockUnavailableError.
+
+        The lock file is never deleted and recreated: another copy may hold
+        a lock on the existing file, and a new file would not conflict with
+        it. A lock file without write permission gets it back with chmod
+        (same file); failing that, on POSIX a read-only handle is enough to
+        lock it.
+        """
+        try:
+            Path(lock_path).parent.mkdir(parents=True, exist_ok=True)
+            return open(lock_path, 'a+')
+        except OSError as e:
+            first_error = e
+        if os.path.exists(lock_path):
+            try:
+                mode = stat.S_IMODE(os.stat(lock_path).st_mode)
+                os.chmod(lock_path, mode | stat.S_IRUSR | stat.S_IWUSR)
+                return open(lock_path, 'a+')
+            except OSError:
+                pass
+            if fcntl:
+                try:
+                    return open(lock_path, 'r')
+                except OSError:
+                    pass
+        raise LockUnavailableError(
+            f"Could not create the lock file {lock_path}: {first_error}. "
+            f"SaltyBet uses it to make sure only one copy uses the data file "
+            f"at a time, so it won't run without it. Check that the folder "
+            f"and the lock file can be written to, then try again.")
 
     def close(self):
         """Release the data file lock. Safe to call more than once."""

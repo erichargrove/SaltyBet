@@ -599,6 +599,32 @@ class FramingTests(WebTest):
         self.assert_no_framing(r)
 
 
+class LockFileApiTests(WebTest):
+    """N4: without a lock file the game is blocked, not run unlocked."""
+
+    def test_no_lock_file_blocks_the_game(self):
+        # N4: the app used to run unlocked, so updates could be lost.
+        if os.geteuid() == 0:
+            self.skipTest('root ignores permissions')
+        self.write({'Eric': record('Eric')})
+        os.chmod(self.dir, 0o555)
+        self.addCleanup(os.chmod, self.dir, 0o755)
+        c = self.client()
+        st = self.ok(c.get('/api/state'))
+        self.assertFalse(st['status']['ready'])
+        self.assertFalse(st['status']['saving_enabled'])
+        self.assertTrue(st['status']['lock_unavailable'])
+        self.assertIsNone(st['status']['lock_error'])
+        self.assertIn('lock file', st['status']['startup_error'])
+        self.assertEqual(st['users'], [])
+        self.assertIn('lock file', self.error(
+            c.post('/api/users', json={'name': 'X'}), status=503))
+        os.chmod(self.dir, 0o755)
+        st = self.ok(c.post('/api/session/retry'))['state']['status']
+        self.assertTrue(st['ready'])
+        self.assertFalse(st['lock_unavailable'])
+
+
 @unittest.skipIf(TestClient is None, "web dependencies not installed")
 class LauncherTests(unittest.TestCase):
 

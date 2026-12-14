@@ -22,7 +22,8 @@ from pydantic import BaseModel, Field
 
 import SaltyBet as backend
 from SaltyBet import (MATCH_TYPES, MAX_BALANCE, MAX_NAME_LENGTH,
-                      AlreadyRunningError, SaltyBet, SaltyBetError)
+                      AlreadyRunningError, LockUnavailableError, SaltyBet,
+                      SaltyBetError)
 
 from . import __version__
 
@@ -61,6 +62,7 @@ class GameSession:
         self.game = None
         self.lock_error = None
         self.startup_error = None
+        self.lock_unavailable = False
         self.migrated_from = None
         self.startup_refills = []
         self.last_result = None
@@ -78,10 +80,16 @@ class GameSession:
             if self.game is not None:
                 return True
             self.lock_error = self.startup_error = None
+            self.lock_unavailable = False
             try:
                 game = self._factory(data_file=self._data_file)
             except AlreadyRunningError as e:
                 self.lock_error = str(e)
+                return False
+            except LockUnavailableError as e:
+                # Not opened at all, so nothing can be saved unlocked.
+                self.startup_error = str(e)
+                self.lock_unavailable = True
                 return False
             except Exception as e:  # noqa: BLE001 - shown in the UI
                 traceback.print_exc()
@@ -121,6 +129,7 @@ class GameSession:
             "data_file": self.data_file,
             "lock_error": self.lock_error,
             "startup_error": self.startup_error,
+            "lock_unavailable": self.lock_unavailable,
             "load_failed": bool(g and g.load_failed),
             "load_error": g.load_error if g else None,
             "corrupt_backup": g.corrupt_backup if g else None,
