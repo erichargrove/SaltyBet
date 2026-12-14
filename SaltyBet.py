@@ -10,6 +10,7 @@ import random
 import shutil
 import sys
 import time
+import unicodedata
 from pathlib import Path
 
 try:
@@ -50,6 +51,7 @@ class AlreadyRunningError(SaltyBetError):
     """Another SaltyBet instance is already using the same data file."""
 
 
+
 def default_data_file():
     """The one place user data lives, unless SALTYBET_DATA_FILE overrides it.
 
@@ -85,6 +87,64 @@ def legacy_data_files():
 
 class DataFileError(Exception):
     """The data file exists but could not be read or failed validation."""
+
+
+# Unicode categories never allowed in a name: control characters (Cc),
+# format characters such as zero-width spaces and bidi overrides (Cf),
+# lone surrogates (Cs) and line/paragraph separators (Zl, Zp).
+_FORBIDDEN_CATEGORIES = {'Cc', 'Cf', 'Cs', 'Zl', 'Zp'}
+_ZWJ = '\u200d'  # Allowed only inside emoji sequences, see name_problem.
+
+
+def name_problem(name):
+    """Why ``name`` is not usable text, or None if it is.
+
+    Shared by every place a name comes in (players, wrestlers, the data
+    file). A name must be a str that can be encoded as UTF-8 (no lone
+    surrogates; those made every web response fail), and must not contain
+    control or invisible format characters, which make look-alike names.
+    The zero-width joiner is allowed between two non-ASCII characters only,
+    because emoji such as family or flag sequences need it.
+    """
+    if not isinstance(name, str):
+        return "Names must be text."
+    try:
+        name.encode('utf-8')
+    except UnicodeEncodeError:
+        return "Names can't contain broken (unpaired surrogate) characters."
+    for i, ch in enumerate(name):
+        if ch == _ZWJ:
+            before = name[i - 1] if i > 0 else ''
+            after = name[i + 1] if i + 1 < len(name) else ''
+            if before > '\x7f' and after > '\x7f' and before != _ZWJ:
+                continue
+        if unicodedata.category(ch) in _FORBIDDEN_CATEGORIES:
+            return ("Names can't contain control characters, line breaks or "
+                    "invisible formatting characters.")
+    return None
+
+
+def clean_name(name, empty_message="Please enter a user name!"):
+    """Normalize a name typed by a user, or raise SaltyBetError.
+
+    Returns the name NFC-normalized (so the same visible text is always
+    stored the same way) and stripped. Raises SaltyBetError with
+    ``empty_message`` if nothing is left, or the reason from name_problem.
+    """
+    if not isinstance(name, str):
+        raise SaltyBetError(empty_message)
+    problem = name_problem(name)
+    if problem:
+        raise SaltyBetError(problem)
+    name = unicodedata.normalize('NFC', name).strip()
+    if not name:
+        raise SaltyBetError(empty_message)
+    return name
+
+
+def name_key(name):
+    """The form two names are compared in: case and normalization folded."""
+    return unicodedata.normalize('NFC', name.casefold())
 
 
 def _is_count(value):
@@ -149,6 +209,14 @@ class User:
         """
         if not isinstance(name, str) or not name.strip():
             raise DataFileError(f"Invalid user name key: {name!r}")
+        try:
+            name.encode('utf-8')
+        except UnicodeEncodeError:
+            # Such a name can't be sent to the browser; loading it would
+            # make every page load fail.
+            raise DataFileError(
+                f"User name {name!r} is not valid text (it contains an "
+                f"unpaired surrogate character)") from None
         if not isinstance(data, dict):
             raise DataFileError(f"Record for {name!r} is not an object")
         missing = [k for k in ('name', 'wrestlebucks', 'wins', 'losses')
@@ -466,21 +534,20 @@ class SaltyBet:
     def add_user(self, name):
         """Add a new user with 1000 WrestleBucks and save.
 
-        The name is stripped; it must be non-empty, at most MAX_NAME_LENGTH
-        characters, and differ from every existing name ignoring case.
+        The name is NFC-normalized and stripped; it must be non-empty, valid
+        text (see name_problem), at most MAX_NAME_LENGTH characters, and
+        differ from every existing name ignoring case.
         Returns ``(name, saved)``: the stored name and whether the save
         worked (see ``last_save_error``). Raises SaltyBetError if the name
         is rejected; nothing is saved then.
         """
-        name = name.strip() if isinstance(name, str) else ''
-        if not name:
-            raise SaltyBetError("Please enter a user name!")
+        name = clean_name(name)
         if len(name) > MAX_NAME_LENGTH:
             raise SaltyBetError(
                 f"User names can be at most {MAX_NAME_LENGTH} characters!")
-        folded = name.casefold()
+        folded = name_key(name)
         for existing in self.users:
-            if existing.casefold() == folded:
+            if name_key(existing) == folded:
                 raise SaltyBetError(f"User '{existing}' already exists!")
 
         self.users[name] = User(name)
@@ -593,13 +660,13 @@ class SaltyBet:
                 "before setting up a new one.")
         if match_type not in MATCH_TYPES:
             raise SaltyBetError(f"Unknown match type: {match_type}")
-        names = [str(w).strip() for w in wrestlers]
-        if len(names) != MATCH_TYPES[match_type]:
+        wrestlers = list(wrestlers)
+        if len(wrestlers) != MATCH_TYPES[match_type]:
             raise SaltyBetError(
                 f"{match_type} needs {MATCH_TYPES[match_type]} wrestlers/teams.")
-        if not all(names):
-            raise SaltyBetError("All wrestler names must be filled!")
-        if len({n.casefold() for n in names}) != len(names):
+        names = [clean_name(str(w), "All wrestler names must be filled!")
+                 for w in wrestlers]
+        if len({name_key(n) for n in names}) != len(names):
             raise SaltyBetError("Wrestler names must be unique!")
         self.current_match = {'type': match_type, 'wrestlers': names}
         self.bets = {}

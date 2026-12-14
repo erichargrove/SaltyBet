@@ -869,5 +869,92 @@ class DefaultPathTests(TempDirTest):
             self.assertEqual(B.default_data_file(), self.path)
 
 
+class NameValidationTests(TempDirTest):
+    """N1, N11: names must be valid, visible, normalized text."""
+
+    def setUp(self):
+        super().setUp()
+        self.write({'Eric': record('Eric')})
+        self.sb = self.make()
+
+    def test_unencodable_names_are_rejected_and_not_saved(self):
+        # N1: a lone surrogate was saved, then every web response failed.
+        before = self.disk()
+        for bad in ['Bad\ud800', '\udc00', 'x\udfffy']:
+            with self.subTest(name=ascii(bad)):
+                with self.assertRaises(B.SaltyBetError):
+                    self.sb.add_user(bad)
+        self.assertEqual(list(self.sb.users), ['Eric'])
+        self.assertEqual(self.disk(), before)
+
+    def test_unencodable_wrestler_names_are_rejected(self):
+        with self.assertRaises(B.SaltyBetError):
+            self.sb.setup_match('One on One', ['A', 'B\ud800'])
+        self.assertIsNone(self.sb.current_match)
+
+    def test_control_and_format_characters_are_rejected(self):
+        # N11: invisible or look-alike names.
+        bad = ['line\nbreak', 'tab\tx', 'Eric​', '‮evil',
+               'a b', 'nul\x00', 'Er‍ic', '‍']
+        for name in bad:
+            with self.subTest(name=ascii(name)):
+                with self.assertRaises(B.SaltyBetError):
+                    self.sb.add_user(name)
+                with self.assertRaises(B.SaltyBetError):
+                    self.sb.setup_match('One on One', ['A', name])
+        self.assertEqual(list(self.sb.users), ['Eric'])
+
+    def test_names_are_nfc_normalized(self):
+        name, saved = self.sb.add_user('Zoë')  # decomposed "Zoë"
+        self.assertEqual((name, saved), ('Zoë', True))
+        self.assertIn('Zoë', self.disk())
+        with self.assertRaises(B.SaltyBetError):
+            self.sb.add_user('ZOË')  # composed, other case
+        m = self.sb.setup_match('One on One', ['Zoë', 'B'])
+        with self.assertRaises(B.SaltyBetError):
+            self.sb.setup_match('One on One', ['Zoë', 'zoë'])
+        self.assertEqual(m['wrestlers'], ['Zoë', 'B'])
+
+    def test_emoji_sequences_and_ordinary_names_are_allowed(self):
+        for good in ['\U0001F468‍\U0001F469‍\U0001F467',
+                     'AC/DC ü', 'José María', 'Kai Lee']:
+            with self.subTest(name=ascii(good)):
+                self.sb.add_user(good)
+        self.sb.close()
+        self.assertEqual(len(self.make().users), 5)
+
+    def test_unencodable_name_in_file_is_a_failed_load_not_a_drop(self):
+        # The file is kept as is, a copy is made and saving stays blocked.
+        content = ('{"Eric": %s, "Bad\\ud800": %s}' % (
+            json.dumps(record('Eric')),
+            json.dumps(record('Bad\ud800')))).encode('ascii')
+        self.sb.close()
+        with open(self.path, 'wb') as f:
+            f.write(content)
+        sb = self.make()
+        self.assertTrue(sb.load_failed)
+        self.assertIn('surrogate', sb.load_error)
+        self.assertEqual(sb.users, {})
+        with open(sb.corrupt_backup, 'rb') as f:
+            self.assertEqual(f.read(), content)
+        self.assertFalse(sb.save_users_to_file())
+        sb.add_user('Cara')
+        with open(self.path, 'rb') as f:
+            self.assertEqual(f.read(), content)
+
+    def test_existing_names_with_old_rules_still_load(self):
+        # Names saved by older versions that are valid text but would be
+        # refused today (not NFC, control characters) still load, so an
+        # existing file never becomes unloadable because of the new rules.
+        self.sb.close()
+        self.write({'Zoë': record('Zoë'),
+                    'line\nbreak': record('line\nbreak')})
+        sb = self.make()
+        self.assertFalse(sb.load_failed)
+        self.assertEqual(set(sb.users), {'Zoë', 'line\nbreak'})
+        with self.assertRaises(B.SaltyBetError):
+            sb.add_user('Zoë')  # same visible name
+
+
 if __name__ == '__main__':
     unittest.main()

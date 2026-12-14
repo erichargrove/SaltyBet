@@ -516,6 +516,40 @@ class ServingTests(WebTest):
         self.assertEqual(local.get('/api/health').status_code, 200)
 
 
+class NameApiTests(WebTest):
+    """N1: names that can't be sent back as JSON are refused."""
+
+    def post_raw(self, c, url, body):
+        return c.post(url, content=body.encode('ascii'),
+                      headers={'content-type': 'application/json'})
+
+    def test_unencodable_names_are_refused_and_state_still_works(self):
+        # N1: this used to be saved, then every state response was a 500.
+        self.write({'Eric': record('Eric')})
+        c = self.client()
+        self.assertIn('surrogate', self.error(
+            self.post_raw(c, '/api/users', '{"name": "Bad\\ud800"}')))
+        self.assertIn('surrogate', self.error(self.post_raw(
+            c, '/api/match',
+            '{"type": "One on One", "wrestlers": ["A", "B\\ud800"]}')))
+        self.assertIn('control', self.error(
+            c.post('/api/users', json={'name': 'Eric​'})))
+        st = self.ok(c.get('/api/state'))
+        self.assertEqual(list(self.users(st)), ['Eric'])
+        self.assertIsNone(st['match'])
+        self.assertEqual(list(self.disk()), ['Eric'])
+
+    def test_unencodable_name_in_file_shows_the_load_failed_screen(self):
+        with open(self.path, 'w', encoding='ascii') as f:
+            f.write('{"Bad\\ud800": {"name": "Bad\\ud800", "wrestlebucks": 1,'
+                    ' "wins": 0, "losses": 0}}')
+        c = self.client()
+        st = self.ok(c.get('/api/state'))['status']
+        self.assertTrue(st['load_failed'])
+        self.assertFalse(st['saving_enabled'])
+        self.assertTrue(st['can_start_over'])
+
+
 @unittest.skipIf(TestClient is None, "web dependencies not installed")
 class LauncherTests(unittest.TestCase):
 
