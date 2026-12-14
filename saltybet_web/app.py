@@ -21,8 +21,8 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 import SaltyBet as backend
-from SaltyBet import (MATCH_TYPES, MAX_NAME_LENGTH, AlreadyRunningError,
-                      SaltyBet, SaltyBetError)
+from SaltyBet import (MATCH_TYPES, MAX_BALANCE, MAX_NAME_LENGTH,
+                      AlreadyRunningError, SaltyBet, SaltyBetError)
 
 from . import __version__
 
@@ -138,6 +138,7 @@ class GameSession:
                     "bet": dict(bet) if bet else None,
                     "stakes": g.quick_stakes(name),
                     "delete_blocked": g.can_delete_user(name),
+                    "balance_blocked": g.can_set_balance(name),
                 })
             if g.current_match:
                 match = {
@@ -152,6 +153,7 @@ class GameSession:
             "status": self.status(),
             "match_types": MATCH_TYPES,
             "max_name_length": MAX_NAME_LENGTH,
+            "max_balance": MAX_BALANCE,
             "users": users,
             "match": match,
             "last_result": self.last_result,
@@ -171,6 +173,10 @@ class MatchSetup(BaseModel):
 
 class Bet(BaseModel):
     wrestler: str
+    amount: int = Field(strict=True)
+
+
+class Balance(BaseModel):
     amount: int = Field(strict=True)
 
 
@@ -303,6 +309,12 @@ def create_app(session: GameSession | None = None, data_file=None,
     def delete_user(name: str):
         with session.lock:
             saved = session.require_game().delete_user(name)
+            return reply(saved, name=name)
+
+    @app.put("/api/balances/{name:path}")
+    def set_balance(name: str, body: Balance):
+        with session.lock:
+            saved = session.require_game().set_balance(name, body.amount)
             return reply(saved, name=name)
 
     # ----------------------------------------------------- match and bets

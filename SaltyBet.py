@@ -38,6 +38,9 @@ MAX_NAME_LENGTH = 30
 # Range of the random hand-out a broke user receives.
 BANKRUPTCY_REFILL = (10, 1000)
 
+# Largest balance that can be set by hand in edit mode.
+MAX_BALANCE = 1_000_000_000
+
 
 class SaltyBetError(Exception):
     """A user action was rejected; the message is meant for the user."""
@@ -522,6 +525,58 @@ class SaltyBet:
             self.users = before
             return False
         print(f"User '{name}' deleted.")
+        return True
+
+    def can_set_balance(self, name):
+        """Why ``name``'s balance can't be set right now, or None if it can.
+
+        The single place for the rules set_balance enforces (apart from the
+        amount itself), so the UI can refuse before showing an editor.
+        """
+        if name not in self.users:
+            return f"User '{name}' not found!"
+        if name in self.bets:
+            return (f"User '{name}' has an open bet on the current match. "
+                    "Resolve or cancel the match before changing their "
+                    "WrestleBucks.")
+        if self.load_failed:
+            return ("Balances can't be changed while saving is disabled "
+                    "because the data file could not be loaded.")
+        return None
+
+    def set_balance(self, name, amount):
+        """Set ``name``'s WrestleBucks to ``amount`` and save.
+
+        ``amount`` must be a whole number (int, not bool) from 0 to
+        MAX_BALANCE. Refused (SaltyBetError, nothing changes) for a bad
+        amount and for anything can_set_balance refuses.
+
+        A balance set to 0 is left as is: like any broke user, they get the
+        bankruptcy hand-out at the next match result or app start (see
+        refill_broke_users), not straight away.
+
+        Returns True if the new balance was saved. If the save fails the old
+        balance is put back and False is returned (see ``last_save_error``).
+        """
+        reason = self.can_set_balance(name)
+        if reason is not None:
+            raise SaltyBetError(reason)
+        if not isinstance(amount, int) or isinstance(amount, bool):
+            raise SaltyBetError("Please enter a valid whole number!")
+        if amount < 0:
+            raise SaltyBetError("WrestleBucks can't be negative!")
+        if amount > MAX_BALANCE:
+            raise SaltyBetError(
+                f"WrestleBucks can be at most {MAX_BALANCE:,}!")
+
+        user = self.users[name]
+        before = user.wrestlebucks
+        user.wrestlebucks = amount
+        if not self.save_users_to_file():
+            user.wrestlebucks = before
+            return False
+        print(f"User '{name}' now has {amount} WrestleBucks "
+              f"(was {before}).")
         return True
 
     # ----- matches and bets -------------------------------------------------
