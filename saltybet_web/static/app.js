@@ -1,6 +1,7 @@
 // SaltyBet web UI: one screen for the roster, match setup, bets and the
-// result. All rules live in the Python backend; this file only renders the
-// state it returns and sends what the user clicks.
+// result, plus Leaderboard and History tabs. All rules live in the Python
+// backend; this file only renders the state it returns and sends what the
+// user clicks.
 
 const THEMES = [
   ["nord", "Nord"],
@@ -82,7 +83,10 @@ const ui = {
   editBalance: null,          // user whose balance input is open
   balanceDraft: "",           // what was typed in that input
   balanceNote: null,          // {name, text}: inline message under a player
+  tab: "match",               // match | leaderboard | history (kept in the URL hash)
+  confirmHistoryReset: false,
 };
+const TABS = ["match", "leaderboard", "history"];
 let flashTimer = null;
 
 function flash(text, kind = "ok") {
@@ -100,8 +104,11 @@ async function act(method, url, json, okText) {
   try {
     const out = await api(method, url, json);
     if (out && out.state) setState(out.state);
+    const text = okText ? (typeof okText === "function" ? okText(out) : okText) : null;
     if (out && out.saved === false) flash(`Not saved! ${out.save_error || ""}`, "error");
-    else if (okText) flash(typeof okText === "function" ? okText(out) : okText);
+    else if (out && out.history_saved === false) {
+      flash(`${text ? `${text} ` : ""}The match was settled, but it could not be saved to the match history.`, "error");
+    } else if (text) flash(text);
     return out;
   } catch (e) {
     if (e.state) setState(e.state);
@@ -124,6 +131,9 @@ function setState(state) {
   if (ui.editBalance && !names.has(ui.editBalance)) ui.editBalance = null;
   if (ui.balanceNote && !names.has(ui.balanceNote.name)) ui.balanceNote = null;
   if (!S.match) ui.editingMatch = false;
+  // Anything may have changed: the other tabs fetch again when shown.
+  board.stale = true;
+  hist.stale = true;
   render();
 }
 
@@ -272,6 +282,7 @@ function render() {
   pill.title = st.saving_enabled ? `Saving to ${st.data_file}` : "Saving is disabled: the data file could not be loaded";
 
   renderBanners();
+  renderTabs(st.ready);
 
   // Keep focus (and caret) across re-renders, e.g. while tabbing through bets.
   const active = document.activeElement;
@@ -279,8 +290,10 @@ function render() {
   const caret = key && "selectionStart" in active ? [active.selectionStart, active.selectionEnd] : null;
 
   const app = document.getElementById("app");
-  app.classList.toggle("no-users", st.ready && !S.users.length);
+  app.classList.toggle("no-users", st.ready && ui.tab === "match" && !S.users.length);
   if (!st.ready) app.replaceChildren(renderBlocked());
+  else if (ui.tab === "leaderboard") app.replaceChildren(renderLeaderboard());
+  else if (ui.tab === "history") app.replaceChildren(renderHistory());
   else app.replaceChildren(
     h("div", { class: "col-main" }, renderRing(), renderLastResult()),
     h("aside", { class: "col-side" }, renderRoster()),
@@ -358,6 +371,7 @@ function renderBanners() {
       h("p", {}, "From now on it is saved there. The old file was left as is."),
     ]));
   }
+  if (st.ready && st.history) out.push(...historyBanners(st.history));
   if (st.startup_refills.length) {
     out.push(banner("startup-refills", "info", "Bankruptcy protection",
       st.startup_refills.map(refillLine)));
@@ -674,6 +688,327 @@ function renderLastResult() {
   return card;
 }
 
+// --------------------------------------------------------------------- tabs
+
+function tabFromHash() {
+  const t = location.hash.replace(/^#/, "");
+  return TABS.includes(t) ? t : "match";
+}
+
+function setupTabs() {
+  ui.tab = tabFromHash();
+  window.addEventListener("hashchange", () => {
+    const t = tabFromHash();
+    if (t === ui.tab) return;
+    ui.tab = t;
+    if (S) { render(); window.scrollTo(0, 0); }
+  });
+}
+
+function renderTabs(ready) {
+  const nav = document.getElementById("tabs");
+  nav.hidden = !ready;
+  for (const a of nav.querySelectorAll(".tab")) {
+    const on = a.dataset.tab === ui.tab;
+    a.classList.toggle("on", on);
+    a.setAttribute("aria-selected", String(on));
+    if (on) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
+  }
+  if (ready && ui.tab === "leaderboard" && board.stale && !board.loading) loadBoard();
+  if (ready && ui.tab === "history" && hist.stale && !hist.loading) loadHistory();
+}
+
+const signed = (n) => (n > 0 ? `+${fmt(n)}` : n < 0 ? `−${fmt(-n)}` : "0");
+const when = (iso) => {
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? iso
+    : d.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+};
+
+function historyBanners(hs) {
+  const out = [];
+  if (hs.load_failed) {
+    const body = [
+      h("p", {}, "The match history file could not be loaded:"),
+      h("p", {}, h("code", {}, hs.file)),
+      h("p", { class: "detail" }, hs.load_error),
+      h("p", {}, "Betting, results and WrestleBucks work as usual (they are saved in the users file). New matches are not written to the history file."),
+    ];
+    const actions = [];
+    if (hs.can_start_over) {
+      body.push(h("p", {}, "A copy of the file was saved as: ", h("code", {}, hs.corrupt_backup)));
+      if (!ui.confirmHistoryReset) {
+        actions.push(h("button", { class: "btn danger", onclick: () => { ui.confirmHistoryReset = true; renderBanners(); } },
+          "Start a new history…"));
+      } else {
+        body.push(h("p", { class: "confirm-text" },
+          "Start a new, empty match history (keeping matches from this session)? The history file is replaced; the copy above is kept."));
+        actions.push(
+          h("button", { class: "btn danger", "data-key": "history-reset-yes", onclick: async () => {
+            const out = await act("POST", "/api/history/start-over", { confirm: true });
+            if (out) {
+              ui.confirmHistoryReset = false;
+              if (out.history_saved === false) flash(`New history not saved: ${out.history_error || ""}`, "error");
+              else flash("Started a new match history.");
+              renderBanners();
+            }
+          } }, "Yes, start a new history"),
+          h("button", { class: "btn", onclick: () => { ui.confirmHistoryReset = false; renderBanners(); } }, "Keep file as is"),
+        );
+      }
+    } else {
+      body.push(h("p", {}, h("strong", {}, "A backup copy could NOT be made"),
+        ", so the history file is left alone for this session. Close SaltyBet, copy the file somewhere safe (or fix it), move it out of the way, then restart."));
+    }
+    out.push(banner("history-load-failed", "bad", "Could not load the match history", body, actions, false));
+  } else if (hs.last_save_error) {
+    out.push(banner(`history-save:${hs.last_save_error}`, "bad", "Could not save the match history", [
+      h("p", {}, "Matches still settle and WrestleBucks are saved as usual. The missing matches are kept while SaltyBet runs and written with the next match that saves; they are lost if SaltyBet is closed first."),
+      h("p", { class: "detail" }, hs.last_save_error),
+    ]));
+  }
+  return out;
+}
+
+// -------------------------------------------------------------- leaderboard
+
+const board = {
+  rows: null, note: "", since: null, loading: false, error: null, stale: true,
+  sort: "wrestlebucks", asc: false,
+};
+const BOARD_COLS = [
+  // key, label, short label (phone), numeric
+  ["name", "Player", "Player", false],
+  ["wrestlebucks", "WrestleBucks", "Bucks", true],
+  ["wins", "Wins", "W", true],
+  ["losses", "Losses", "L", true],
+  ["win_rate", "Win rate", "Win %", true],
+  ["net_profit", "Net profit*", "Net*", true],
+];
+
+async function loadBoard() {
+  board.loading = true;
+  board.stale = false;
+  try {
+    const out = await api("GET", "/api/leaderboard");
+    board.rows = out.rows;
+    board.note = out.net_profit_note;
+    board.since = out.net_profit_since;
+    board.error = null;
+  } catch (e) {
+    board.error = e.message;
+    if (e.state) S = e.state;
+  } finally {
+    board.loading = false;
+  }
+  if (ui.tab === "leaderboard") render();
+}
+
+function sortBoard(key) {
+  if (board.sort === key) board.asc = !board.asc;
+  else { board.sort = key; board.asc = key === "name"; }
+  render();
+}
+
+function sortedRows() {
+  const key = board.sort;
+  const dir = board.asc ? 1 : -1;
+  const byName = (a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+  return [...board.rows].sort((a, b) => {
+    if (key === "name") return dir * byName(a, b);
+    return dir * (a[key] - b[key]) || (b.wrestlebucks - a.wrestlebucks) || byName(a, b);
+  });
+}
+
+function renderLeaderboard() {
+  const card = h("section", { class: "card board", "aria-labelledby": "board-h" },
+    h("div", { class: "card-head" }, h("h2", { id: "board-h" }, "Leaderboard"),
+      h("span", { class: "count" }, board.rows && board.rows.length ? `${board.rows.length}` : "")));
+  if (board.error) {
+    card.append(h("div", { class: "empty" }, h("p", {}, "Couldn't load the leaderboard."),
+      h("p", { class: "detail" }, board.error),
+      h("button", { class: "btn", onclick: loadBoard }, "Try again")));
+    return card;
+  }
+  if (!board.rows) { card.append(h("div", { class: "skeleton" })); return card; }
+  if (!board.rows.length) {
+    card.append(h("div", { class: "empty" }, h("div", { class: "big" }, "🏅"),
+      h("p", {}, "No players yet."), h("p", { class: "muted" }, "Add players on the Match tab; they show up here.")));
+    return card;
+  }
+
+  // A sort picker too: on a phone the table header is hidden.
+  card.append(h("label", { class: "sort-pick" }, h("span", { class: "muted" }, "Sort by"),
+    h("select", { "aria-label": "Sort leaderboard by", "data-key": "board-sort",
+      onchange: (e) => { board.sort = e.target.value; board.asc = board.sort === "name"; render(); } },
+    BOARD_COLS.map(([k, label]) => h("option", { value: k, selected: k === board.sort }, label.replace("*", ""))))));
+
+  const head = h("tr", {}, h("th", { scope: "col", class: "rank" }, "#"),
+    BOARD_COLS.map(([k, label, , num]) => {
+      const on = board.sort === k;
+      return h("th", { scope: "col", class: num ? "num" : null,
+        "aria-sort": on ? (board.asc ? "ascending" : "descending") : null },
+      h("button", { type: "button", class: `sort${on ? " on" : ""}`, "data-key": `sort:${k}`,
+        title: `Sort by ${label.replace("*", "").toLowerCase()}`, onclick: () => sortBoard(k) },
+      label, h("span", { class: "arrow", "aria-hidden": "true" }, on ? (board.asc ? "▲" : "▼") : "↕")));
+    }));
+  const body = h("tbody", {}, sortedRows().map((r, i) => h("tr", {},
+    h("td", { class: "rank" }, i < 3 ? ["🥇", "🥈", "🥉"][i] : String(i + 1)),
+    h("td", { class: "player-cell" },
+      h("span", { class: "avatar small", style: `--hue:${hue(r.name)}`, "aria-hidden": "true" }, initials(r.name)),
+      h("span", { class: "name" }, r.name)),
+    h("td", { class: "num money-cell", "data-label": "WrestleBucks" }, bucks(r.wrestlebucks)),
+    h("td", { class: "num", "data-label": "Wins" }, fmt(r.wins)),
+    h("td", { class: "num", "data-label": "Losses" }, fmt(r.losses)),
+    h("td", { class: "num", "data-label": "Win rate" }, r.wins + r.losses ? `${r.win_rate}%` : "–"),
+    h("td", { class: `num ${r.net_profit > 0 ? "up" : r.net_profit < 0 ? "down" : ""}`, "data-label": "Net profit*" },
+      signed(r.net_profit)),
+    // One summary line instead of the number columns on a phone.
+    h("td", { class: "phone-stats muted" },
+      `${fmt(r.wins)}W – ${fmt(r.losses)}L · ${r.wins + r.losses ? `${r.win_rate}%` : "–"} · Net* `,
+      h("span", { class: r.net_profit > 0 ? "up" : r.net_profit < 0 ? "down" : null }, signed(r.net_profit))))));
+  card.append(h("div", { class: "table-wrap" }, h("table", { class: "board-table" }, h("thead", {}, head), body)));
+  card.append(h("p", { class: "note muted" }, "* ", board.note,
+    board.since ? ` History started ${when(board.since)}.` : " No matches have been recorded yet."));
+  return card;
+}
+
+// ------------------------------------------------------------------ history
+
+const HISTORY_PAGE = 20;
+const hist = {
+  matches: [], nextBefore: null, names: { users: [], wrestlers: [] }, players: [], total: 0,
+  user: "", wrestler: "", wrestlerDraft: "", loading: false, error: null, stale: true, loaded: false, seq: 0,
+};
+
+async function loadHistory(more = false) {
+  if (more && hist.loading) return;
+  // A newer request (e.g. a filter changed meanwhile) wins over older ones.
+  const seq = ++hist.seq;
+  hist.loading = true;
+  hist.stale = false;
+  if (!more) render();
+  const q = new URLSearchParams({ limit: String(HISTORY_PAGE) });
+  if (more && hist.nextBefore != null) q.set("before", String(hist.nextBefore));
+  if (hist.user) q.set("user", hist.user);
+  if (hist.wrestler) q.set("wrestler", hist.wrestler);
+  try {
+    const out = await api("GET", `/api/history?${q}`);
+    if (seq !== hist.seq) return;
+    hist.matches = more ? hist.matches.concat(out.matches) : out.matches;
+    hist.nextBefore = out.next_before;
+    hist.names = out.names;
+    hist.players = out.players;
+    hist.total = out.history.matches;
+    hist.error = null;
+    hist.loaded = true;
+  } catch (e) {
+    if (seq !== hist.seq) return;
+    hist.error = e.message;
+    if (!more) { hist.matches = []; hist.nextBefore = null; }
+  } finally {
+    if (seq === hist.seq) {
+      hist.loading = false;
+      if (ui.tab === "history") render();
+    }
+  }
+}
+
+function setHistoryFilter(patch) {
+  Object.assign(hist, patch);
+  hist.wrestlerDraft = hist.wrestler;
+  loadHistory();
+}
+
+function renderHistory() {
+  const card = h("section", { class: "card history", "aria-labelledby": "history-h" },
+    h("div", { class: "card-head" }, h("h2", { id: "history-h" }, "Match history"),
+      h("span", { class: "count" }, hist.total ? `${hist.total}` : "")));
+
+  const filtering = !!(hist.user || hist.wrestler);
+  if (hist.total || filtering) {
+    const users = [...hist.names.users];
+    if (hist.user && !users.includes(hist.user)) users.unshift(hist.user);
+    const form = h("form", { class: "filters", role: "search", onsubmit: (e) => {
+      e.preventDefault();
+      setHistoryFilter({ wrestler: hist.wrestlerDraft.trim() });
+    } },
+    h("label", { class: "filter" }, h("span", { class: "muted" }, "Player"),
+      h("select", { "aria-label": "Show matches of player", "data-key": "filter-user",
+        onchange: (e) => setHistoryFilter({ user: e.target.value }) },
+      h("option", { value: "" }, "All players"),
+      users.map((n) => h("option", { value: n, selected: n === hist.user }, n)))),
+    h("label", { class: "filter" }, h("span", { class: "muted" }, "Wrestler"),
+      h("input", { type: "text", list: "wrestler-names", placeholder: "Any wrestler", autocomplete: "off",
+        "aria-label": "Show matches of wrestler", "data-key": "filter-wrestler", value: hist.wrestlerDraft,
+        oninput: (e) => { hist.wrestlerDraft = e.target.value; },
+        onchange: (e) => { if (e.target.value.trim() !== hist.wrestler) setHistoryFilter({ wrestler: e.target.value.trim() }); } }),
+      h("datalist", { id: "wrestler-names" }, hist.names.wrestlers.map((n) => h("option", { value: n })))),
+    h("div", { class: "filter-actions" },
+      h("button", { type: "submit", class: "btn" }, "Filter"),
+      filtering ? h("button", { type: "button", class: "btn ghost", "data-key": "filter-clear",
+        onclick: () => setHistoryFilter({ user: "", wrestler: "" }) }, "Clear") : null));
+    card.append(form);
+  }
+
+  if (hist.error) {
+    card.append(h("div", { class: "empty" }, h("p", {}, "Couldn't load the match history."),
+      h("p", { class: "detail" }, hist.error),
+      h("button", { class: "btn", onclick: () => loadHistory() }, "Try again")));
+    return card;
+  }
+  if (!hist.loaded) { card.append(h("div", { class: "skeleton" })); return card; }
+  if (!hist.matches.length) {
+    card.append(filtering
+      ? h("div", { class: "empty" }, h("div", { class: "big" }, "🔍"),
+          h("p", {}, "No matches match these filters."),
+          h("p", { class: "muted" }, [hist.user ? `Player: ${hist.user}` : null, hist.wrestler ? `Wrestler: ${hist.wrestler}` : null].filter(Boolean).join(" · ")),
+          h("button", { class: "btn", onclick: () => setHistoryFilter({ user: "", wrestler: "" }) }, "Clear filters"))
+      : h("div", { class: "empty" }, h("div", { class: "big" }, "📜"),
+          h("p", {}, "No matches recorded yet"),
+          h("p", { class: "muted" }, "Every match you resolve or call off from now on shows up here, newest first.")));
+    return card;
+  }
+
+  // Names to mark as deleted (not when the users file failed to load).
+  const current = S.status.load_failed ? null : new Set(hist.players);
+  card.append(h("ol", { class: "matches" }, hist.matches.map((m) => renderHistoryMatch(m, current))));
+  if (hist.nextBefore != null) {
+    card.append(h("div", { class: "more" }, h("button", {
+      class: "btn", "data-key": "load-more", disabled: hist.loading, onclick: () => loadHistory(true),
+    }, hist.loading ? "Loading…" : "Load more")));
+  } else if (hist.matches.length > HISTORY_PAGE) {
+    card.append(h("p", { class: "more muted small-text" }, "That's every match."));
+  }
+  return card;
+}
+
+function renderHistoryMatch(m, current) {
+  const corner = (w) => `--corner:var(--c${m.wrestlers.indexOf(w) + 1})`;
+  const vs = [];
+  m.wrestlers.forEach((w, i) => {
+    if (i) vs.push(h("span", { class: "vs" }, "vs"));
+    vs.push(h("span", { class: `hw${w === m.winner ? " won" : ""}`, style: corner(w) }, w));
+  });
+  const bets = m.bets.length
+    ? h("ul", { class: "hbets" }, m.bets.map((b) => {
+        const kind = m.cancelled ? "off" : b.net > 0 ? "won" : "lost";
+        return h("li", { class: kind },
+          h("span", { class: "name" }, b.user,
+            !current || current.has(b.user) ? null : h("span", { class: "tag gone", title: "No longer a player" }, "deleted")),
+          h("span", { class: "muted small-text" }, `${bucks(b.amount)} on ${b.wrestler}`),
+          h("span", { class: "delta" }, m.cancelled ? "called off" : signed(b.net)));
+      }))
+    : h("p", { class: "muted small-text nobets" }, m.cancelled ? "No bets were placed." : "No bets were placed on this match.");
+  return h("li", { class: `hmatch${m.cancelled ? " cancelled" : ""}` },
+    h("div", { class: "hhead" },
+      h("span", { class: "htype" }, m.type),
+      m.cancelled ? h("span", { class: "nc-tag" }, "No contest") : h("span", { class: "win-tag" }, `🏆 ${m.winner} wins`),
+      h("time", { class: "muted small-text", datetime: m.time }, when(m.time))),
+    h("div", { class: "hvs" }, vs),
+    bets);
+}
+
 // --------------------------------------------------------------------- boot
 
 async function load() {
@@ -689,4 +1024,5 @@ async function load() {
 
 setupThemes();
 setupEditToggle();
+setupTabs();
 load();

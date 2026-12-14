@@ -8,7 +8,10 @@ Bet fake money (WrestleBucks) on fake wrestling/sports matches with friends, fro
 - **Players**: add players (everyone starts with 1,000 WrestleBucks) and delete them with an inline confirm. A player with an open bet on the current match can't be deleted until the match is resolved, cancelled or their bet is cleared.
 - **Match types**: One on One, Triple Threat, Fatal 4 Way and Five to Eight Way matches.
 - **Bets**: a winning bet pays out double the stake (the stake back plus the same amount again, so a net gain equal to the stake); a losing bet loses the stake. The payout is the same for every match type. No money moves until the match is resolved, so bets can be changed or cleared until then, and **No contest** cancels the match and calls off every bet.
+- **Three tabs**: **Match** (the betting screen above), **Leaderboard** and **History**. The tab is kept in the address (`#leaderboard`, `#history`), so reloading stays on it.
 - **Stats**: WrestleBucks balance and win/loss record for each player.
+- **Leaderboard**: every current player with WrestleBucks, wins, losses, win rate and net profit. Sorted by WrestleBucks; click a column header (or use **Sort by** on a phone) to sort by another column, click again to reverse. Wins, losses and win rate are all time (the players' own counters); **net profit only counts matches recorded since match history started** (see below), which the page notes under the table. Deleted players are not listed.
+- **Match history**: every match resolved or called off, newest first, 20 at a time with **Load more**: match type, wrestlers, the winner (or *No contest*), the time, and each player's stake, side and result. Filter by player (deleted players included, marked *deleted*) or by wrestler; names match ignoring upper/lower case.
 - **Hidden edit mode**: click the 🏆 logo or the SaltyBet title 5 times quickly (each click within about 2 seconds of the last) to turn on edit mode; an "Edit mode" banner shows while it is on. Then click a player's WrestleBucks in the roster, type the new amount (0 to 1,000,000,000) and press Enter to save, or Esc to cancel. A player with an open bet can't be changed until the match is resolved or cancelled. Five more quick clicks, the banner's **Turn off** button or reloading the page turns it off. A player set to 0 gets the usual bankruptcy hand-out after the next match (or at the next start).
 - **Bankruptcy protection**: any player who is broke (0 WrestleBucks and no open bet) gets a random hand-out of 10-1000 WrestleBucks after each match and at startup. Hand-outs are shown with the match result.
 - **Themes**: Nord, Catppuccin (Latte, Frappé, Macchiato, Mocha), Gruvbox (dark, light), Dracula and Tokyo Night (night, storm, day). The choice is remembered per browser.
@@ -58,11 +61,22 @@ Set `SALTYBET_DATA_FILE` to use a different file, e.g. `SALTYBET_DATA_FILE=/tmp/
 - Saves are atomic: the file is written to a temporary file and moved into place, and the previous version is kept as `saltybet_users.json.bak`. If a save fails, the page tells you.
 - If the data file can't be read or is invalid, a copy is kept as `saltybet_users.json.corrupt-<timestamp>`, the page tells you, and nothing is saved until you confirm **Start over** on the page. If that copy could not be made, starting over is not offered: copy the file somewhere safe (or fix it), move it out of the way and restart.
 
+### Match history
+
+Finished matches are logged in a separate file next to the data file: `saltybet_history.json` next to `saltybet_users.json` (with `SALTYBET_DATA_FILE=/path/mine.json` it is `/path/mine_history.json`). The users file format is unchanged.
+
+- What is recorded: for each match resolved or called off (**No contest**), a number, the time, the match type, the wrestlers, the winner (none for a no contest) and every bet: player, side, stake, payout and net result. Balances and manual edits in edit mode are not recorded. Closing SaltyBet with a match still open is not recorded as a no contest.
+- History starts empty with the version that added it: older matches were never stored, so history-based figures (net profit) cover only matches from then on.
+- Players who are deleted keep their past matches in the history, under their name.
+- The history is kept forever; there is no clearing it from the page.
+- It is saved with the same care as the users file (atomic saves, `saltybet_history.json.bak`, symlinks and permissions kept), but money never depends on it: the users file is saved first and on its own. If the history can't be saved, the match is still settled and saved, and the page says the history could not be saved (matches are kept while SaltyBet runs and written with the next match that saves).
+- If the history file can't be read or is invalid, a copy is kept as `saltybet_history.json.corrupt-<timestamp>`, the page says so, and the file is left alone; betting goes on as usual. **Start a new history** on the page replaces it with a new one (keeping this session's matches).
+
 ## Files
 
-- `SaltyBet.py`: core backend: users, matches, bets, payouts and data storage. All game rules live here.
+- `SaltyBet.py`: core backend: users, matches, bets, payouts, match history, leaderboard and data storage. All game rules live here.
 - `saltybet_web/`: the local web app: `app.py` (FastAPI routes over the backend), `__main__.py` (the `saltybet` launcher) and `static/` (HTML, JS and CSS; no build step).
-- `tests/`: backend tests (`test_saltybet.py`) and API tests (`test_web.py`).
+- `tests/`: backend tests (`test_saltybet.py`), API tests (`test_web.py`) and match history / leaderboard tests (`test_history.py`).
 
 ## Running the tests
 

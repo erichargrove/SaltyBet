@@ -176,6 +176,394 @@ def _is_count(value):
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
+def _is_int(value):
+    """True for an int that is not a bool."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _write_json_atomic(path, data, new_file_mode=None):
+    """Write ``data`` as JSON to ``path`` atomically, or raise.
+
+    The JSON goes to a uniquely named temporary file in the same directory,
+    is flushed and fsynced, then moved over the real file with os.replace,
+    so an interrupted save never leaves a half-written file. The previous
+    file is kept as ``<path>.bak`` (best effort). If ``path`` is a symlink,
+    the file it points to is replaced and the link is kept; an existing
+    file keeps its permissions, a new one gets ``new_file_mode`` (default:
+    what the umask allows).
+    """
+    real = Path(os.path.realpath(path))
+    tmp_path = None
+    try:
+        real.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_path = SaltyBet._make_temp_file(real)
+        with open(fd, 'w', encoding='utf-8') as f:
+            json.dump(data, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        if real.exists():
+            # Keep the file's permissions (mkstemp makes it 0600).
+            shutil.copymode(real, tmp_path)
+            try:
+                shutil.copy2(real, real.with_name(real.name + '.bak'))
+            except OSError:
+                pass  # The backup is best effort; the save still is atomic.
+        else:
+            mode = new_file_mode
+            if mode is None:
+                mode = 0o666 & ~_current_umask()
+            os.chmod(tmp_path, mode)
+        os.replace(tmp_path, real)
+        SaltyBet._fsync_dir(real.parent)
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise  # KeyboardInterrupt etc. too: the real file is untouched.
+
+
+def _backup_corrupt(path):
+    """Copy an unloadable file to ``<path>.corrupt-<timestamp>``.
+
+    Returns the copy's path, or None if it could not be made.
+    """
+    stamp = time.strftime('%Y%m%d-%H%M%S')
+    backup = f"{path}.corrupt-{stamp}"
+    n = 1
+    while os.path.exists(backup):
+        backup = f"{path}.corrupt-{stamp}-{n}"
+        n += 1
+    try:
+        shutil.copy2(path, backup)
+    except OSError as e:
+        print(f"Could not back up {path}: {e}")
+        return None
+    return backup
+
+
+def _reject_duplicate_keys(pairs):
+    """json object_pairs_hook: a repeated key makes the file invalid."""
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise DataFileError(f"Duplicate key {key!r}")
+        obj[key] = value
+    return obj
+
+
+# ------------------------------------------------------------ match history
+
+HISTORY_FILE_NAME = "saltybet_history.json"
+HISTORY_VERSION = 1
+
+# Most history entries one read returns.
+MAX_HISTORY_PAGE = 100
+
+
+def history_file_for(data_file):
+    """Where the match history for ``data_file`` lives: next to it.
+
+    For the usual ``saltybet_users.json`` it is ``saltybet_history.json`` in
+    the same folder. A data file with another name (e.g. one picked with
+    SALTYBET_DATA_FILE) gets ``<its name without .json>_history.json``, so
+    two data files in one folder never share (and fight over) one history.
+    The path is next to ``data_file`` as given: a symlinked data file's
+    history is next to the link, not the file it points to.
+    """
+    path = Path(data_file)
+    if path.name == DATA_FILE_NAME:
+        return str(path.with_name(HISTORY_FILE_NAME))
+    stem = path.name[:-5] if path.name.lower().endswith('.json') else path.name
+    return str(path.with_name(f"{stem}_history.json"))
+
+
+def _user_name_problem(name):
+    """Why a user name in the history file is unusable, or None.
+
+    The same rule the users file uses (User.from_dict): non-empty text that
+    can be sent to the browser. Older data files may hold names that
+    clean_name would now refuse, and their matches must still load.
+    """
+    if not isinstance(name, str) or not name.strip():
+        return "must be a non-empty name"
+    try:
+        name.encode('utf-8')
+    except UnicodeEncodeError:
+        return "is not valid text (unpaired surrogate)"
+    return None
+
+
+def _check_history_entry(entry, last_id):
+    """Validate one history entry; raise DataFileError if it is malformed."""
+    if not isinstance(entry, dict):
+        raise DataFileError("A history entry is not an object")
+    eid = entry.get('id')
+    where = f"History entry {eid!r}"
+    if not _is_int(eid) or eid <= last_id:
+        raise DataFileError(f"{where}: id must be a whole number larger than "
+                            f"the one before ({last_id})")
+    expected = {'id', 'time', 'type', 'wrestlers', 'winner', 'cancelled',
+                'bets'}
+    if set(entry) != expected:
+        raise DataFileError(f"{where}: fields must be exactly "
+                            f"{', '.join(sorted(expected))}")
+    if not isinstance(entry['time'], str) or not entry['time']:
+        raise DataFileError(f"{where}: time must be text")
+    if not isinstance(entry['type'], str) or name_problem(entry['type']) \
+            or not entry['type'].strip():
+        raise DataFileError(f"{where}: invalid match type")
+    wrestlers = entry['wrestlers']
+    if not isinstance(wrestlers, list) or len(wrestlers) < 2:
+        raise DataFileError(f"{where}: needs at least two wrestlers")
+    for w in wrestlers:
+        if not isinstance(w, str) or not w.strip() or name_problem(w):
+            raise DataFileError(f"{where}: invalid wrestler name {w!r}")
+    if len({name_key(w) for w in wrestlers}) != len(wrestlers):
+        raise DataFileError(f"{where}: wrestler names repeat")
+    cancelled = entry['cancelled']
+    if not isinstance(cancelled, bool):
+        raise DataFileError(f"{where}: cancelled must be true or false")
+    winner = entry['winner']
+    if cancelled:
+        if winner is not None:
+            raise DataFileError(f"{where}: a no contest has no winner")
+    elif winner not in wrestlers:
+        raise DataFileError(f"{where}: the winner is not in the match")
+    bets = entry['bets']
+    if not isinstance(bets, list):
+        raise DataFileError(f"{where}: bets must be a list")
+    seen = set()
+    for bet in bets:
+        if not isinstance(bet, dict) or set(bet) != {
+                'user', 'wrestler', 'amount', 'payout', 'net'}:
+            raise DataFileError(f"{where}: malformed bet")
+        problem = _user_name_problem(bet['user'])
+        if problem:
+            raise DataFileError(f"{where}: bet user {bet['user']!r} {problem}")
+        if bet['user'] in seen:
+            raise DataFileError(f"{where}: {bet['user']!r} bet twice")
+        seen.add(bet['user'])
+        if bet['wrestler'] not in wrestlers:
+            raise DataFileError(f"{where}: a bet is on a wrestler who is not "
+                                f"in the match")
+        if not _is_int(bet['amount']) or bet['amount'] <= 0:
+            raise DataFileError(f"{where}: a stake must be a positive whole "
+                                f"number")
+        if not _is_count(bet['payout']) or not _is_int(bet['net']):
+            raise DataFileError(f"{where}: payout and net must be whole "
+                                f"numbers")
+
+
+class MatchHistory:
+    """The append-only log of finished matches, kept in its own file.
+
+    Money never depends on it: the users file is saved first and on its
+    own, and a history that can't be read or written only means matches
+    are not logged (the UI says so). Same safety rules as the users file:
+    atomic saves with a ``.bak``, symlinks and permissions kept, and an
+    unloadable file is copied to ``.corrupt-<timestamp>`` and never
+    overwritten until the user chooses to start a new history.
+
+    The file holds ``{"version": 1, "matches": [entry, ...]}``, oldest
+    first. Each entry: ``id`` (1, 2, 3, ... never reused), ``time`` (UTC,
+    ISO 8601), ``type``, ``wrestlers``, ``winner`` (None for a no contest),
+    ``cancelled`` and ``bets``: one ``{user, wrestler, amount, payout,
+    net}`` per bet. A won bet pays out twice the stake (net +stake), a lost
+    one nothing (net -stake), a called-off one gives the stake back
+    (net 0). Balances and manual balance edits are not recorded.
+    """
+
+    def __init__(self, path, new_file_mode=None):
+        self.path = str(path)
+        self.new_file_mode = new_file_mode
+        self.entries = []
+        self.load_failed = False
+        self.load_error = None
+        self.corrupt_backup = None
+        self.last_save_error = None
+        self.load()
+
+    # ---------------------------------------------------------- loading
+
+    @staticmethod
+    def _parse(text):
+        try:
+            data = json.loads(text, object_pairs_hook=_reject_duplicate_keys)
+        except json.JSONDecodeError as e:
+            raise DataFileError(f"Invalid JSON: {e}") from e
+        if not isinstance(data, dict) or set(data) != {'version', 'matches'}:
+            raise DataFileError('Top level must be an object with "version" '
+                                'and "matches"')
+        if data['version'] != HISTORY_VERSION:
+            raise DataFileError(f"Unknown history version {data['version']!r}")
+        if not isinstance(data['matches'], list):
+            raise DataFileError('"matches" must be a list')
+        last_id = 0
+        for entry in data['matches']:
+            _check_history_entry(entry, last_id)
+            last_id = entry['id']
+        return data['matches']
+
+    def load(self):
+        """Read the history file. A missing file is an empty history.
+
+        Returns True if it loaded. If it exists but can't be read or is
+        invalid, a ``.corrupt-<timestamp>`` copy is kept, ``load_failed``
+        is set and the file is not written until ``start_over()``. Matches
+        finished meanwhile are still kept in memory.
+        """
+        if not os.path.exists(self.path):
+            return True
+        try:
+            with open(self.path, 'r', encoding='utf-8') as f:
+                text = f.read()
+            entries = self._parse(text)
+        except (OSError, UnicodeDecodeError, DataFileError) as e:
+            self.load_failed = True
+            self.load_error = str(e)
+            self.corrupt_backup = _backup_corrupt(self.path)
+            print(f"Could not load the match history {self.path}: {e}")
+            return False
+        self.entries = entries
+        return True
+
+    def can_start_over(self):
+        """True if a new history may replace the unloadable file (a copy exists)."""
+        return self.load_failed and self.corrupt_backup is not None
+
+    def start_over(self):
+        """Replace an unloadable history file with a new one.
+
+        Keeps the matches finished this session. Raises SaltyBetError if
+        the file loaded fine or no copy of it could be made. Returns
+        whether the new file was saved.
+        """
+        if not self.load_failed:
+            raise SaltyBetError("The match history loaded fine; there is "
+                                "nothing to start over from.")
+        if self.corrupt_backup is None:
+            raise SaltyBetError(
+                "A backup copy of the match history could NOT be made, so "
+                "starting a new one is not allowed: it would destroy the "
+                "only copy. Close SaltyBet, copy the history file somewhere "
+                "safe (or fix it), move it out of the way, then restart.")
+        self.load_failed = False
+        return self.save()
+
+    # ----------------------------------------------------------- saving
+
+    def save(self):
+        """Write the whole history atomically. Returns True on success."""
+        if self.load_failed:
+            self.last_save_error = (
+                "The match history file could not be loaded, so it is not "
+                "written (that would replace it). Start a new history to "
+                "turn recording back on.")
+            return False
+        try:
+            _write_json_atomic(self.path, {'version': HISTORY_VERSION,
+                                           'matches': self.entries},
+                               self.new_file_mode)
+        except Exception as e:  # noqa: BLE001 - reported, never fatal
+            self.last_save_error = (f"Could not save the match history to "
+                                    f"{self.path}: {e}")
+            print(self.last_save_error)
+            return False
+        self.last_save_error = None
+        return True
+
+    def record(self, match, winner, bets, cancelled=False, when=None):
+        """Append one finished match and save. Returns whether it was saved.
+
+        ``match`` is ``{'type', 'wrestlers'}``, ``bets`` a list of
+        ``{user, wrestler, amount, payout, net}``. The entry stays in
+        memory even if the save fails, so the next save writes it.
+        """
+        stamp = when if when is not None else time.time()
+        entry = {
+            'id': (self.entries[-1]['id'] + 1) if self.entries else 1,
+            'time': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(stamp)),
+            'type': match['type'],
+            'wrestlers': list(match['wrestlers']),
+            'winner': None if cancelled else winner,
+            'cancelled': bool(cancelled),
+            'bets': [{k: b[k] for k in ('user', 'wrestler', 'amount',
+                                        'payout', 'net')} for b in bets],
+        }
+        self.entries.append(entry)
+        return self.save()
+
+    # ---------------------------------------------------------- reading
+
+    def page(self, limit=20, before=None, user=None, wrestler=None):
+        """Matches newest first, ``limit`` at a time.
+
+        ``before``: only matches with a smaller id (pass the previous
+        page's ``next_before`` to get the next page). ``user`` /
+        ``wrestler``: only matches that user bet on / that wrestler was in,
+        names compared ignoring case and Unicode normalization.
+        Returns ``{'matches': [...], 'next_before': id or None}``.
+        """
+        limit = max(1, min(int(limit), MAX_HISTORY_PAGE))
+        user_k = name_key(user) if user else None
+        wrestler_k = name_key(wrestler) if wrestler else None
+        out = []
+        next_before = None
+        for entry in reversed(self.entries):
+            if before is not None and entry['id'] >= before:
+                continue
+            if user_k is not None and not any(
+                    name_key(b['user']) == user_k for b in entry['bets']):
+                continue
+            if wrestler_k is not None and not any(
+                    name_key(w) == wrestler_k for w in entry['wrestlers']):
+                continue
+            if len(out) == limit:
+                next_before = out[-1]['id']
+                break
+            out.append(entry)
+        return {'matches': [json.loads(json.dumps(e)) for e in out],
+                'next_before': next_before}
+
+    def names(self):
+        """Every user and wrestler name in the history (for the filters)."""
+        users, wrestlers = {}, {}
+        for entry in self.entries:
+            for b in entry['bets']:
+                users.setdefault(name_key(b['user']), b['user'])
+            for w in entry['wrestlers']:
+                wrestlers.setdefault(name_key(w), w)
+        order = lambda d: sorted(d.values(), key=name_key)  # noqa: E731
+        return {'users': order(users), 'wrestlers': order(wrestlers)}
+
+    def net_profit(self):
+        """Net WrestleBucks won or lost per user (keyed by name_key)."""
+        totals = {}
+        for entry in self.entries:
+            for b in entry['bets']:
+                k = name_key(b['user'])
+                totals[k] = totals.get(k, 0) + b['net']
+        return totals
+
+    def since(self):
+        """Time of the first recorded match, or None if there is none."""
+        return self.entries[0]['time'] if self.entries else None
+
+    def status(self):
+        return {
+            'file': self.path,
+            'matches': len(self.entries),
+            'since': self.since(),
+            'load_failed': self.load_failed,
+            'load_error': self.load_error,
+            'corrupt_backup': self.corrupt_backup,
+            'can_start_over': self.can_start_over(),
+            'last_save_error': self.last_save_error,
+        }
+
+
 class User:
     """Represents a user in the Salty Bet system."""
 
@@ -285,6 +673,11 @@ class SaltyBet:
 
         # Path an older data file was copied from on first start, if any.
         self.migrated_from = None
+        # The match log (MatchHistory), opened next to the data file.
+        self.history = None
+        # Whether the last resolve/cancel was written to the history
+        # (None: nothing was recorded).
+        self.last_history_saved = None
         self._lock_files = []
         try:
             self._open(data_file, lock)
@@ -321,6 +714,20 @@ class SaltyBet:
         if self._lock_files:
             self._remove_stale_temp_files()
         self.load_users_from_file()
+        self.history = MatchHistory(self.history_file,
+                                    new_file_mode=self._data_file_mode())
+
+    @property
+    def history_file(self):
+        """The match history file that goes with this data file."""
+        return history_file_for(self.data_file)
+
+    def _data_file_mode(self):
+        """The users file's permissions (a new history file gets the same)."""
+        try:
+            return stat.S_IMODE(os.stat(self.data_file).st_mode)
+        except OSError:
+            return None
 
     @property
     def _lock_file(self):
@@ -360,18 +767,19 @@ class SaltyBet:
         temp file that exists now belongs to nobody. Temp files never hold
         the only copy of anything; the data file is replaced atomically.
         """
-        data_path = Path(os.path.realpath(self.data_file))
-        pattern = self._temp_name_pattern(data_path)
-        try:
-            names = os.listdir(data_path.parent)
-        except OSError:
-            return
-        for name in names:
-            if pattern.fullmatch(name):
-                try:
-                    os.unlink(data_path.parent / name)
-                except OSError:
-                    pass
+        for path in (self.data_file, self.history_file):
+            data_path = Path(os.path.realpath(path))
+            pattern = self._temp_name_pattern(data_path)
+            try:
+                names = os.listdir(data_path.parent)
+            except OSError:
+                continue
+            for name in names:
+                if pattern.fullmatch(name):
+                    try:
+                        os.unlink(data_path.parent / name)
+                    except OSError:
+                        pass
 
     def _migrate_legacy_file(self):
         """On first start, copy data written by an older version.
@@ -527,37 +935,9 @@ class SaltyBet:
             return False
 
         users_data = {name: user.to_dict() for name, user in self.users.items()}
-        # Write next to the real file: if the data file is a symlink, the
-        # file it points to is replaced and the link is kept.
-        data_path = Path(os.path.realpath(self.data_file))
-        tmp_path = None
         try:
-            data_path.parent.mkdir(parents=True, exist_ok=True)
-            fd, tmp_path = self._make_temp_file(data_path)
-            with open(fd, 'w', encoding='utf-8') as f:
-                json.dump(users_data, f, indent=2)
-                f.flush()
-                os.fsync(f.fileno())
-            if data_path.exists():
-                # Keep the data file's permissions (mkstemp makes it 0600).
-                shutil.copymode(data_path, tmp_path)
-                try:
-                    shutil.copy2(data_path,
-                                 data_path.with_name(data_path.name + '.bak'))
-                except OSError:
-                    pass  # The backup is best effort; the save still is atomic.
-            else:
-                os.chmod(tmp_path, 0o666 & ~_current_umask())
-            os.replace(tmp_path, data_path)
-            self._fsync_dir(data_path.parent)
-        except BaseException as e:
-            if tmp_path is not None:
-                try:
-                    tmp_path.unlink()
-                except OSError:
-                    pass
-            if not isinstance(e, Exception):
-                raise  # KeyboardInterrupt etc.: the real file is untouched.
+            _write_json_atomic(self.data_file, users_data)
+        except Exception as e:
             self.last_save_error = f"Could not save to {self.data_file}: {e}"
             print(self.last_save_error)
             return False
@@ -583,17 +963,8 @@ class SaltyBet:
     @staticmethod
     def _parse_users(text):
         """Parse and validate the data file contents. All or nothing."""
-
-        def no_duplicate_keys(pairs):
-            obj = {}
-            for key, value in pairs:
-                if key in obj:
-                    raise DataFileError(f"Duplicate key {key!r}")
-                obj[key] = value
-            return obj
-
         try:
-            data = json.loads(text, object_pairs_hook=no_duplicate_keys)
+            data = json.loads(text, object_pairs_hook=_reject_duplicate_keys)
         except json.JSONDecodeError as e:
             raise DataFileError(f"Invalid JSON: {e}") from e
         if not isinstance(data, dict):
@@ -634,18 +1005,7 @@ class SaltyBet:
 
     def _backup_corrupt_file(self):
         """Copy the unloadable data file aside. Returns the copy's path or None."""
-        stamp = time.strftime('%Y%m%d-%H%M%S')
-        backup = f"{self.data_file}.corrupt-{stamp}"
-        n = 1
-        while os.path.exists(backup):
-            backup = f"{self.data_file}.corrupt-{stamp}-{n}"
-            n += 1
-        try:
-            shutil.copy2(self.data_file, backup)
-        except OSError as e:
-            print(f"Could not back up {self.data_file}: {e}")
-            return None
-        return backup
+        return _backup_corrupt(self.data_file)
 
     def acknowledge_load_failure(self):
         """User confirmed: start over with an empty user list and allow saves."""
@@ -885,16 +1245,39 @@ class SaltyBet:
         bet = self.bets.get(user_name)
         return bet['amount'] if bet else 0
 
-    def cancel_match(self):
+    def cancel_match(self, record=True):
         """Cancel the current match (no contest). Every bet is called off.
 
         Stakes were never taken, so nobody gains or loses anything.
-        Returns the cancelled bets.
+        Returns the cancelled bets. With ``record`` (the default) a set-up
+        match is logged in the history as a no contest;
+        ``last_history_saved`` says whether that was saved. Shutting down
+        passes ``record=False``: closing the app is not a no contest.
         """
-        cancelled = self.bets
+        match, cancelled = self.current_match, self.bets
         self.current_match = None
         self.bets = {}
+        self.last_history_saved = None
+        if match and record:
+            self._record_history(match, None, [
+                {'user': user, 'wrestler': bet['wrestler'],
+                 'amount': bet['amount'], 'payout': bet['amount'], 'net': 0}
+                for user, bet in cancelled.items()], cancelled=True)
         return cancelled
+
+    def _record_history(self, match, winner, bets, cancelled=False):
+        """Log a finished match. Never raises: money never depends on it."""
+        try:
+            saved = self.history.record(match, winner, bets,
+                                        cancelled=cancelled)
+        except Exception as e:  # noqa: BLE001 - logged, settling goes on
+            self.history.last_save_error = (
+                f"Could not record the match in the history: "
+                f"{type(e).__name__}: {e}")
+            print(self.history.last_save_error)
+            saved = False
+        self.last_history_saved = saved
+        return saved
 
     def refill_broke_users(self):
         """Give every broke user (balance <= 0, no open bet) a random hand-out.
@@ -914,8 +1297,9 @@ class SaltyBet:
 
         A match with no bets can be resolved too; it is simply closed.
         Returns a dict with ``winner``, ``results`` (one dict per bet with
-        user, wrestler, amount, won, payout, net, balance), ``refills`` and
-        ``saved``. Raises SaltyBetError if there is no match or the winner
+        user, wrestler, amount, won, payout, net, balance), ``refills``,
+        ``saved`` (the users file) and ``history_saved`` (the match was
+        logged; see ``history.last_save_error`` when it is False). Raises SaltyBetError if there is no match or the winner
         is not in it.
         """
         if not self.current_match:
@@ -923,6 +1307,7 @@ class SaltyBet:
         if winner not in self.current_match['wrestlers']:
             raise SaltyBetError("Please select a winner from the current match!")
 
+        match = self.current_match
         results = []
         for user_name, bet in self.bets.items():
             user = self.users[user_name]
@@ -944,6 +1329,42 @@ class SaltyBet:
         self.current_match = None
         self.bets = {}
         refills = self.refill_broke_users()
+        # Money first and on its own: the history write can't affect it.
         saved = self.save_users_to_file()
+        history_saved = self._record_history(match, winner, results)
         return {'winner': winner, 'results': results, 'refills': refills,
-                'saved': saved}
+                'saved': saved, 'history_saved': history_saved}
+
+    # ----- standings --------------------------------------------------------
+
+    LEADERBOARD_ORDERS = ('wrestlebucks', 'wins', 'win_rate', 'net_profit')
+
+    def leaderboard(self, order='wrestlebucks'):
+        """Current users ranked, best first.
+
+        WrestleBucks, wins, losses and win rate come from each user's
+        counters (all time). ``net_profit`` comes from the match history,
+        so it only covers matches recorded since the history began (see
+        ``history.since()``). Deleted users are not listed. Ties are
+        broken by WrestleBucks, then name.
+        Raises SaltyBetError for an unknown ``order``.
+        """
+        if order not in self.LEADERBOARD_ORDERS:
+            raise SaltyBetError(
+                f"Unknown order {order!r}; use one of "
+                f"{', '.join(self.LEADERBOARD_ORDERS)}.")
+        profit = self.history.net_profit()
+        rows = []
+        for name, user in self.users.items():
+            stats = user.get_stats()
+            rows.append({
+                'name': name,
+                'wrestlebucks': user.wrestlebucks,
+                'wins': user.wins,
+                'losses': user.losses,
+                'win_rate': round(stats['win_rate'], 1),
+                'net_profit': profit.get(name_key(name), 0),
+            })
+        rows.sort(key=lambda r: name_key(r['name']))
+        rows.sort(key=lambda r: (r[order], r['wrestlebucks']), reverse=True)
+        return rows

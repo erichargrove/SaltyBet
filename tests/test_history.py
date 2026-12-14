@@ -1,0 +1,668 @@
+"""Match history and leaderboard tests. Run with:  python -m unittest discover tests
+
+Every test works on data files in a fresh temporary directory, never on a
+real data file.
+"""
+
+import json
+import os
+import shutil
+import stat
+import sys
+import tempfile
+import unittest
+import warnings
+from unittest import mock
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+
+import SaltyBet as B  # noqa: E402
+
+try:
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message="Using `httpx`")
+        from fastapi.testclient import TestClient
+    from saltybet_web.app import GameSession, create_app
+except ImportError:  # dev dependencies not installed
+    TestClient = None
+
+
+def record(name, bucks=1000, wins=0, losses=0):
+    return {'name': name, 'wrestlebucks': bucks, 'wins': wins,
+            'losses': losses}
+
+
+class HistoryTest(unittest.TestCase):
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix='saltybet_history_test_')
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.path = os.path.join(self.dir, 'saltybet_users.json')
+        self.hpath = os.path.join(self.dir, 'saltybet_history.json')
+
+    def write_users(self, users):
+        with open(self.path, 'w', encoding='utf-8') as f:
+            json.dump({u['name']: u for u in users}, f)
+
+    def write_history(self, content):
+        if not isinstance(content, str):
+            content = json.dumps(content)
+        with open(self.hpath, 'w', encoding='utf-8') as f:
+            f.write(content)
+
+    def history_disk(self):
+        with open(self.hpath, encoding='utf-8') as f:
+            return json.load(f)
+
+    def users_disk(self):
+        with open(self.path, encoding='utf-8') as f:
+            return json.load(f)
+
+    def make(self, path=None, **kw):
+        sb = B.SaltyBet(data_file=path or self.path, **kw)
+        self.addCleanup(sb.close)
+        return sb
+
+    def play(self, sb, wrestlers, bets, winner=None):
+        """Set up a match, place ``bets`` {user: (wrestler, amount)}, then
+        resolve it for ``winner`` (or cancel it if winner is None)."""
+        kind = {2: 'One on One', 3: 'Triple Threat'}[len(wrestlers)]
+        sb.setup_match(kind, wrestlers)
+        for user, (w, amount) in bets.items():
+            sb.place_bet(user, w, amount)
+        if winner is None:
+            sb.cancel_match()
+            return None
+        return sb.resolve_match(winner)
+
+
+class RecordingTests(HistoryTest):
+
+    def setUp(self):
+        super().setUp()
+        self.write_users([record('Eric'), record('Adam')])
+        self.sb = self.make()
+
+    def test_no_history_file_until_a_match_ends(self):
+        self.assertEqual(self.sb.history_file, self.hpath)
+        self.assertFalse(os.path.exists(self.hpath))
+        self.assertEqual(self.sb.history.entries, [])
+
+    def test_resolve_records_every_bet(self):
+        out = self.play(self.sb, ['Rock', 'Mankind'],
+                        {'Eric': ('Rock', 100), 'Adam': ('Mankind', 40)},
+                        'Rock')
+        self.assertTrue(out['saved'])
+        self.assertTrue(out['history_saved'])
+        data = self.history_disk()
+        self.assertEqual(data['version'], 1)
+        [entry] = data['matches']
+        self.assertEqual(entry['id'], 1)
+        self.assertRegex(entry['time'], r'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$')
+        self.assertEqual(entry['type'], 'One on One')
+        self.assertEqual(entry['wrestlers'], ['Rock', 'Mankind'])
+        self.assertEqual(entry['winner'], 'Rock')
+        self.assertFalse(entry['cancelled'])
+        self.assertEqual(entry['bets'], [
+            {'user': 'Eric', 'wrestler': 'Rock', 'amount': 100,
+             'payout': 200, 'net': 100},
+            {'user': 'Adam', 'wrestler': 'Mankind', 'amount': 40,
+             'payout': 0, 'net': -40},
+        ])
+
+    def test_no_balances_recorded(self):
+        self.play(self.sb, ['Rock', 'Mankind'], {'Eric': ('Rock', 100)},
+                  'Rock')
+        text = open(self.hpath, encoding='utf-8').read()
+        self.assertNotIn('balance', text)
+        self.assertNotIn('wrestlebucks', text)
+
+    def test_cancel_records_a_no_contest(self):
+        self.play(self.sb, ['Rock', 'Mankind'], {'Eric': ('Rock', 100)})
+        self.assertTrue(self.sb.last_history_saved)
+        [entry] = self.history_disk()['matches']
+        self.assertTrue(entry['cancelled'])
+        self.assertIsNone(entry['winner'])
+        self.assertEqual(entry['bets'], [
+            {'user': 'Eric', 'wrestler': 'Rock', 'amount': 100,
+             'payout': 100, 'net': 0}])
+
+    def test_match_without_bets_is_recorded(self):
+        self.play(self.sb, ['Rock', 'Mankind'], {}, 'Mankind')
+        self.play(self.sb, ['Rock', 'Mankind'], {})
+        self.assertEqual([e['bets'] for e in self.history_disk()['matches']],
+                         [[], []])
+
+    def test_cancel_without_match_or_on_shutdown_records_nothing(self):
+        self.sb.cancel_match()
+        self.sb.setup_match('One on One', ['Rock', 'Mankind'])
+        self.sb.cancel_match(record=False)
+        self.assertIsNone(self.sb.last_history_saved)
+        self.assertFalse(os.path.exists(self.hpath))
+
+    def test_manual_balance_edits_are_not_recorded(self):
+        self.sb.set_balance('Eric', 5)
+        self.assertFalse(os.path.exists(self.hpath))
+        self.play(self.sb, ['Rock', 'Mankind'], {}, 'Rock')
+        self.assertEqual(len(self.history_disk()['matches']), 1)
+
+    def test_ids_increase_and_persist_across_restart(self):
+        for winner in ('Rock', None, 'Mankind'):
+            self.play(self.sb, ['Rock', 'Mankind'], {'Eric': ('Rock', 10)},
+                      winner)
+        self.sb.close()
+        sb = self.make()
+        self.assertEqual([e['id'] for e in sb.history.entries], [1, 2, 3])
+        self.play(sb, ['Rock', 'Mankind'], {}, 'Rock')
+        self.assertEqual([e['id'] for e in self.history_disk()['matches']],
+                         [1, 2, 3, 4])
+        self.assertTrue(os.path.exists(self.hpath + '.bak'))
+
+    def test_users_file_format_unchanged(self):
+        self.play(self.sb, ['Rock', 'Mankind'], {'Eric': ('Rock', 100)},
+                  'Rock')
+        self.assertEqual(self.users_disk(), {
+            'Eric': record('Eric', 1100, wins=1), 'Adam': record('Adam')})
+
+    def test_deleted_user_stays_in_history(self):
+        self.play(self.sb, ['Rock', 'Mankind'], {'Adam': ('Rock', 100)},
+                  'Mankind')
+        self.assertTrue(self.sb.delete_user('Adam'))
+        self.sb.close()
+        sb = self.make()
+        page = sb.history.page(user='adam')
+        self.assertEqual(len(page['matches']), 1)
+        self.assertEqual(page['matches'][0]['bets'][0]['user'], 'Adam')
+        self.assertIn('Adam', sb.history.names()['users'])
+        self.assertNotIn('Adam', [r['name'] for r in sb.leaderboard()])
+
+    def test_stale_history_temp_files_are_removed_at_start(self):
+        stale = self.hpath + '.abc123.tmp'
+        with open(stale, 'w') as f:
+            f.write('{')
+        self.sb.close()
+        self.make()
+        self.assertFalse(os.path.exists(stale))
+
+
+class HistoryFailureTests(HistoryTest):
+    """A broken history never blocks betting, settling or the users file."""
+
+    def setUp(self):
+        super().setUp()
+        self.write_users([record('Eric'), record('Adam')])
+
+    def test_unwritable_history_does_not_break_settling(self):
+        sb = self.make()
+        os.mkdir(self.hpath)  # os.replace onto a directory fails
+        out = self.play(sb, ['Rock', 'Mankind'], {'Eric': ('Rock', 100)},
+                        'Rock')
+        self.assertTrue(out['saved'])
+        self.assertFalse(out['history_saved'])
+        self.assertIn('Could not save the match history',
+                      sb.history.last_save_error)
+        self.assertEqual(self.users_disk()['Eric']['wrestlebucks'], 1100)
+        self.assertIsNone(sb.current_match)
+        # Cancel works too and the entries are kept for the next save.
+        self.play(sb, ['Rock', 'Mankind'], {'Adam': ('Rock', 5)})
+        self.assertFalse(sb.last_history_saved)
+        self.assertEqual(len(sb.history.entries), 2)
+        os.rmdir(self.hpath)
+        self.play(sb, ['Rock', 'Mankind'], {}, 'Rock')
+        self.assertTrue(sb.last_history_saved)
+        self.assertIsNone(sb.history.last_save_error)
+        self.assertEqual([e['id'] for e in self.history_disk()['matches']],
+                         [1, 2, 3])
+
+    def test_unexpected_history_error_does_not_break_settling(self):
+        sb = self.make()
+        with mock.patch.object(sb.history, 'record',
+                               side_effect=RuntimeError('boom')):
+            out = self.play(sb, ['Rock', 'Mankind'],
+                            {'Eric': ('Rock', 100)}, 'Rock')
+        self.assertTrue(out['saved'])
+        self.assertFalse(out['history_saved'])
+        self.assertIn('boom', sb.history.last_save_error)
+        self.assertEqual(self.users_disk()['Eric']['wrestlebucks'], 1100)
+
+    def test_users_save_happens_before_history(self):
+        sb = self.make()
+        order = []
+        real_users, real_hist = sb.save_users_to_file, sb.history.save
+        with mock.patch.object(sb, 'save_users_to_file', side_effect=lambda:
+                               order.append('users') or real_users()), \
+                mock.patch.object(sb.history, 'save', side_effect=lambda:
+                                  order.append('history') or real_hist()):
+            self.play(sb, ['Rock', 'Mankind'], {}, 'Rock')
+        self.assertEqual(order, ['users', 'history'])
+
+    def test_failed_users_save_still_records_history(self):
+        sb = self.make()
+        with mock.patch.object(sb, 'save_users_to_file', return_value=False):
+            out = self.play(sb, ['Rock', 'Mankind'], {}, 'Rock')
+        self.assertFalse(out['saved'])
+        self.assertTrue(out['history_saved'])
+
+    CORRUPT = {
+        'truncated': '{"version": 1, "matches": [{"id": 1',
+        'not_json_object': '[]',
+        'wrong_version': json.dumps({'version': 9, 'matches': []}),
+        'ids_not_increasing': json.dumps({'version': 1, 'matches': [
+            {'id': 2, 'time': 't', 'type': 'One on One',
+             'wrestlers': ['A', 'B'], 'winner': 'A', 'cancelled': False,
+             'bets': []},
+            {'id': 2, 'time': 't', 'type': 'One on One',
+             'wrestlers': ['A', 'B'], 'winner': 'A', 'cancelled': False,
+             'bets': []}]}),
+        'winner_not_in_match': json.dumps({'version': 1, 'matches': [
+            {'id': 1, 'time': 't', 'type': 'One on One',
+             'wrestlers': ['A', 'B'], 'winner': 'C', 'cancelled': False,
+             'bets': []}]}),
+        'control_char_wrestler': json.dumps({'version': 1, 'matches': [
+            {'id': 1, 'time': 't', 'type': 'One on One',
+             'wrestlers': ['A\u200b', 'B'], 'winner': 'B',
+             'cancelled': False, 'bets': []}]}),
+        'bad_stake': json.dumps({'version': 1, 'matches': [
+            {'id': 1, 'time': 't', 'type': 'One on One',
+             'wrestlers': ['A', 'B'], 'winner': 'B', 'cancelled': False,
+             'bets': [{'user': 'Eric', 'wrestler': 'A', 'amount': True,
+                       'payout': 0, 'net': -1}]}]}),
+    }
+
+    def test_corrupt_history_is_kept_and_never_overwritten(self):
+        for label, content in self.CORRUPT.items():
+            with self.subTest(label):
+                for f in os.listdir(self.dir):
+                    if 'history' in f:
+                        os.remove(os.path.join(self.dir, f))
+                self.write_history(content)
+                sb = self.make()
+                h = sb.history
+                self.assertTrue(h.load_failed)
+                self.assertTrue(h.load_error)
+                self.assertTrue(h.can_start_over())
+                with open(h.corrupt_backup, encoding='utf-8') as f:
+                    self.assertEqual(f.read(), content)
+                self.assertIn('.corrupt-', h.corrupt_backup)
+                # Betting and settling go on; the users file is saved.
+                out = self.play(sb, ['Rock', 'Mankind'],
+                                {'Eric': ('Rock', 10)}, 'Rock')
+                self.assertTrue(out['saved'])
+                self.assertFalse(out['history_saved'])
+                with open(self.hpath, encoding='utf-8') as f:
+                    self.assertEqual(f.read(), content)
+                sb.close()
+                self.write_users([record('Eric'), record('Adam')])
+
+    def test_start_over_keeps_this_sessions_matches(self):
+        self.write_history('{oops')
+        sb = self.make()
+        self.play(sb, ['Rock', 'Mankind'], {}, 'Rock')
+        self.assertTrue(sb.history.start_over())
+        self.assertFalse(sb.history.load_failed)
+        self.assertEqual(len(self.history_disk()['matches']), 1)
+        with self.assertRaises(B.SaltyBetError):
+            sb.history.start_over()  # nothing to start over from now
+
+    def test_start_over_refused_without_backup_copy(self):
+        self.write_history('{oops')
+        with mock.patch.object(B, '_backup_corrupt', return_value=None):
+            sb = self.make()
+        self.assertFalse(sb.history.can_start_over())
+        with self.assertRaises(B.SaltyBetError):
+            sb.history.start_over()
+        self.play(sb, ['Rock', 'Mankind'], {}, 'Rock')
+        self.assertEqual(open(self.hpath).read(), '{oops')
+
+    def test_corrupt_users_file_leaves_history_alone(self):
+        sb = self.make()
+        self.play(sb, ['Rock', 'Mankind'], {'Eric': ('Rock', 10)}, 'Rock')
+        sb.close()
+        with open(self.path, 'w') as f:
+            f.write('{')
+        sb = self.make()
+        self.assertTrue(sb.load_failed)
+        self.assertFalse(sb.history.load_failed)
+        self.assertEqual(len(sb.history.entries), 1)
+
+
+class LocationTests(HistoryTest):
+    """The history goes next to whatever data file is used."""
+
+    def test_history_name_for_data_file(self):
+        self.assertEqual(B.history_file_for('/x/saltybet_users.json'),
+                         '/x/saltybet_history.json')
+        self.assertEqual(B.history_file_for('/x/test.json'),
+                         '/x/test_history.json')
+        self.assertEqual(B.history_file_for('/x/data'),
+                         '/x/data_history.json')
+
+    def test_custom_data_file_via_env(self):
+        custom = os.path.join(self.dir, 'sub', 'mine.json')
+        with mock.patch.dict(os.environ, {'SALTYBET_DATA_FILE': custom}), \
+                mock.patch.object(B, 'legacy_data_files', return_value=[]):
+            sb = B.SaltyBet()
+        self.addCleanup(sb.close)
+        sb.add_user('Eric')
+        self.play(sb, ['Rock', 'Mankind'], {}, 'Rock')
+        self.assertTrue(os.path.exists(
+            os.path.join(self.dir, 'sub', 'mine_history.json')))
+        self.assertFalse(os.path.exists(self.hpath))
+
+    def test_per_user_default_dir(self):
+        xdg = os.path.join(self.dir, 'xdg')
+        env = {'XDG_DATA_HOME': xdg, 'HOME': self.dir}
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(B, 'legacy_data_files', return_value=[]):
+            os.environ.pop('SALTYBET_DATA_FILE', None)
+            if sys.platform in ('win32', 'darwin'):
+                self.skipTest('XDG location is Linux only')
+            sb = B.SaltyBet()
+            self.addCleanup(sb.close)
+        sb.add_user('Eric')
+        self.play(sb, ['Rock', 'Mankind'], {}, 'Rock')
+        self.assertTrue(os.path.exists(
+            os.path.join(xdg, 'saltybet', 'saltybet_history.json')))
+
+    def test_two_data_files_in_one_folder_have_separate_histories(self):
+        a = self.make(os.path.join(self.dir, 'a.json'))
+        b = self.make(os.path.join(self.dir, 'b.json'))
+        self.play(a, ['Rock', 'Mankind'], {}, 'Rock')
+        self.assertEqual(len(b.history.entries), 0)
+        self.assertTrue(os.path.exists(
+            os.path.join(self.dir, 'a_history.json')))
+
+    @unittest.skipIf(os.name == 'nt', 'symlinks need privileges on Windows')
+    def test_symlinked_history_stays_a_symlink_and_keeps_mode(self):
+        self.write_users([record('Eric')])
+        real = os.path.join(self.dir, 'elsewhere', 'h.json')
+        os.makedirs(os.path.dirname(real))
+        with open(real, 'w') as f:
+            json.dump({'version': 1, 'matches': []}, f)
+        os.chmod(real, 0o640)
+        os.symlink(real, self.hpath)
+        sb = self.make()
+        self.play(sb, ['Rock', 'Mankind'], {}, 'Rock')
+        self.assertTrue(os.path.islink(self.hpath))
+        self.assertEqual(len(self.history_disk()['matches']), 1)
+        self.assertEqual(stat.S_IMODE(os.stat(real).st_mode), 0o640)
+
+    @unittest.skipIf(os.name == 'nt', 'symlinks need privileges on Windows')
+    def test_history_next_to_symlinked_data_file(self):
+        real = os.path.join(self.dir, 'real', 'saltybet_users.json')
+        os.makedirs(os.path.dirname(real))
+        with open(real, 'w') as f:
+            json.dump({'Eric': record('Eric')}, f)
+        os.symlink(real, self.path)
+        sb = self.make()
+        self.play(sb, ['Rock', 'Mankind'], {'Eric': ('Rock', 5)}, 'Rock')
+        self.assertTrue(os.path.islink(self.path))
+        self.assertTrue(os.path.exists(self.hpath))  # next to the link
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX permissions')
+    def test_new_history_gets_users_file_mode(self):
+        self.write_users([record('Eric')])
+        os.chmod(self.path, 0o600)
+        sb = self.make()
+        self.play(sb, ['Rock', 'Mankind'], {}, 'Rock')
+        self.assertEqual(stat.S_IMODE(os.stat(self.hpath).st_mode), 0o600)
+
+
+class PagingTests(HistoryTest):
+
+    def setUp(self):
+        super().setUp()
+        self.write_users([record('Eric', 10**6), record('Zoë', 10**6)])
+        self.sb = self.make()
+        # 7 matches: Zoë bets on odd ones; wrestlers alternate.
+        for i in range(7):
+            ws = ['Kane', 'Édge'] if i % 2 else ['Sting', 'Vader']
+            bets = {'Eric': (ws[0], 1)}
+            if i % 2:
+                bets['Zoë'] = (ws[1], 1)
+            self.play(self.sb, ws, bets, ws[0] if i != 3 else None)
+
+    def ids(self, page):
+        return [m['id'] for m in page['matches']]
+
+    def test_newest_first_with_before_cursor(self):
+        h = self.sb.history
+        p1 = h.page(limit=3)
+        self.assertEqual(self.ids(p1), [7, 6, 5])
+        self.assertEqual(p1['next_before'], 5)
+        p2 = h.page(limit=3, before=p1['next_before'])
+        self.assertEqual(self.ids(p2), [4, 3, 2])
+        p3 = h.page(limit=3, before=p2['next_before'])
+        self.assertEqual(self.ids(p3), [1])
+        self.assertIsNone(p3['next_before'])
+        exact = h.page(limit=7)
+        self.assertEqual(len(exact['matches']), 7)
+        self.assertIsNone(exact['next_before'])
+
+    def test_cursor_is_stable_when_new_matches_arrive(self):
+        p1 = self.sb.history.page(limit=3)
+        self.play(self.sb, ['A', 'B'], {}, 'A')
+        p2 = self.sb.history.page(limit=3, before=p1['next_before'])
+        self.assertEqual(self.ids(p2), [4, 3, 2])
+
+    def test_filters_fold_case_and_normalization(self):
+        h = self.sb.history
+        nfd_zoe = 'zoe\u0308'.upper()
+        self.assertEqual(self.ids(h.page(user=nfd_zoe)), [6, 4, 2])
+        self.assertEqual(self.ids(h.page(wrestler='e\u0301DGE')), [6, 4, 2])
+        self.assertEqual(self.ids(h.page(wrestler='vader')), [7, 5, 3, 1])
+        self.assertEqual(self.ids(h.page(user='eric', wrestler='KANE',
+                                         limit=2)), [6, 4])
+        self.assertEqual(h.page(user='nobody')['matches'], [])
+        self.assertEqual(self.ids(h.page(user='zoë', limit=2, before=6)),
+                         [4, 2])
+
+    def test_limit_is_capped(self):
+        self.assertEqual(len(self.sb.history.page(limit=0)['matches']), 1)
+        with mock.patch.object(B, 'MAX_HISTORY_PAGE', 2):
+            self.assertEqual(len(self.sb.history.page(limit=50)['matches']),
+                             2)
+
+    def test_page_is_a_copy(self):
+        self.sb.history.page()['matches'][0]['bets'].clear()
+        self.assertTrue(self.sb.history.entries[-1]['bets'])
+
+
+class LeaderboardTests(HistoryTest):
+
+    def setUp(self):
+        super().setUp()
+        # Counters from before history began: Adam has many old wins.
+        self.write_users([record('Eric', 1000, 1, 1),
+                          record('Adam', 500, 9, 1),
+                          record('Cara', 2000, 0, 3)])
+        self.sb = self.make()
+        self.play(self.sb, ['A', 'B'], {'Eric': ('A', 300),
+                                        'Adam': ('B', 100)}, 'A')
+        self.play(self.sb, ['A', 'B'], {'Cara': ('A', 50)}, 'A')
+
+    def names(self, order='wrestlebucks'):
+        return [r['name'] for r in self.sb.leaderboard(order)]
+
+    def test_orders(self):
+        self.assertEqual(self.names(), ['Cara', 'Eric', 'Adam'])
+        self.assertEqual(self.names('wins'), ['Adam', 'Eric', 'Cara'])
+        self.assertEqual(self.names('win_rate'), ['Adam', 'Eric', 'Cara'])
+        self.assertEqual(self.names('net_profit'), ['Eric', 'Cara', 'Adam'])
+        with self.assertRaises(B.SaltyBetError):
+            self.sb.leaderboard('losses_desc')
+
+    def test_rows_use_counters_and_history(self):
+        rows = {r['name']: r for r in self.sb.leaderboard()}
+        self.assertEqual(rows['Adam'], {
+            'name': 'Adam', 'wrestlebucks': 400, 'wins': 9, 'losses': 2,
+            'win_rate': 81.8, 'net_profit': -100})
+        self.assertEqual(rows['Eric']['net_profit'], 300)
+        self.assertEqual(rows['Cara']['net_profit'], 50)
+
+    def test_no_contest_counts_zero_and_deleted_users_leave(self):
+        self.play(self.sb, ['A', 'B'], {'Eric': ('B', 100)})
+        self.assertEqual({r['name']: r['net_profit']
+                          for r in self.sb.leaderboard()}['Eric'], 300)
+        self.sb.delete_user('Adam')
+        self.assertNotIn('Adam', self.names())
+
+
+@unittest.skipIf(TestClient is None, "web dependencies not installed "
+                 "(pip install -e '.[dev]')")
+class HistoryApiTests(HistoryTest):
+
+    def client(self):
+        session = GameSession(data_file=self.path)
+        self.session = session
+        self.addCleanup(session.close)
+        c = TestClient(create_app(session=session),
+                       base_url='http://127.0.0.1')
+        c.__enter__()
+        self.addCleanup(c.__exit__, None, None, None)
+        return c
+
+    def ok(self, r):
+        self.assertEqual(r.status_code, 200, r.text)
+        return r.json()
+
+    def setUp(self):
+        super().setUp()
+        self.write_users([record('Eric'), record('Adam')])
+        self.c = self.client()
+
+    def match(self, wrestlers, bets, winner):
+        self.ok(self.c.post('/api/match', json={
+            'type': 'One on One', 'wrestlers': wrestlers}))
+        for user, (w, amount) in bets.items():
+            self.ok(self.c.put(f'/api/bets/{user}',
+                               json={'wrestler': w, 'amount': amount}))
+        if winner is None:
+            return self.ok(self.c.post('/api/match/cancel'))
+        return self.ok(self.c.post('/api/match/resolve',
+                                   json={'winner': winner}))
+
+    def test_resolve_and_cancel_report_history_saved(self):
+        out = self.match(['Rock', 'Mankind'], {'Eric': ('Rock', 10)}, 'Rock')
+        self.assertTrue(out['saved'])
+        self.assertTrue(out['history_saved'])
+        out = self.match(['Rock', 'Mankind'], {'Eric': ('Rock', 10)}, None)
+        self.assertTrue(out['history_saved'])
+        hist = out['state']['status']['history']
+        self.assertEqual(hist['matches'], 2)
+        self.assertEqual(hist['file'], self.hpath)
+
+    def test_history_route_pages_and_filters(self):
+        for i in range(5):
+            ws = ['Kane', 'Edge'] if i % 2 else ['Sting', 'Vader']
+            self.match(ws, {'Eric': (ws[0], 1)} if i < 4 else {}, ws[1])
+        out = self.ok(self.c.get('/api/history?limit=2'))
+        self.assertEqual([m['id'] for m in out['matches']], [5, 4])
+        self.assertEqual(out['next_before'], 4)
+        out = self.ok(self.c.get('/api/history', params={
+            'limit': 2, 'before': out['next_before']}))
+        self.assertEqual([m['id'] for m in out['matches']], [3, 2])
+        out = self.ok(self.c.get('/api/history', params={'user': ' ERIC '}))
+        self.assertEqual([m['id'] for m in out['matches']], [4, 3, 2, 1])
+        self.assertEqual(out['filters'], {'user': 'ERIC', 'wrestler': None})
+        out = self.ok(self.c.get('/api/history', params={'wrestler': 'kane'}))
+        self.assertEqual([m['id'] for m in out['matches']], [4, 2])
+        self.assertEqual(out['names'], {
+            'users': ['Eric'], 'wrestlers': ['Edge', 'Kane', 'Sting',
+                                             'Vader']})
+        self.assertEqual(out['players'], ['Eric', 'Adam'])
+
+    def test_history_route_rejects_bad_input(self):
+        for params in ({'limit': 0}, {'limit': 1000}, {'before': 0},
+                       {'limit': 'x'}):
+            r = self.c.get('/api/history', params=params)
+            self.assertEqual(r.status_code, 400, params)
+        r = self.c.get('/api/history', params={'user': 'a\u200bb'})
+        self.assertEqual(r.status_code, 400)
+        self.assertIn('invisible', r.json()['detail'])
+
+    def test_empty_history(self):
+        out = self.ok(self.c.get('/api/history'))
+        self.assertEqual(out['matches'], [])
+        self.assertIsNone(out['next_before'])
+        self.assertEqual(out['history']['matches'], 0)
+
+    def test_deleted_user_stays_in_history(self):
+        self.match(['Rock', 'Mankind'], {'Adam': ('Rock', 10)}, 'Rock')
+        self.ok(self.c.delete('/api/users/Adam'))
+        out = self.ok(self.c.get('/api/history', params={'user': 'adam'}))
+        self.assertEqual(out['matches'][0]['bets'][0]['user'], 'Adam')
+        self.assertNotIn('Adam', out['players'])
+        board = self.ok(self.c.get('/api/leaderboard'))
+        self.assertEqual([r['name'] for r in board['rows']], ['Eric'])
+
+    def test_leaderboard_route(self):
+        self.match(['Rock', 'Mankind'], {'Eric': ('Rock', 10),
+                                         'Adam': ('Rock', 500)}, 'Mankind')
+        out = self.ok(self.c.get('/api/leaderboard'))
+        self.assertEqual(out['order'], 'wrestlebucks')
+        self.assertEqual([r['name'] for r in out['rows']], ['Eric', 'Adam'])
+        self.assertIn('since match history started', out['net_profit_note'])
+        self.assertIsNotNone(out['net_profit_since'])
+        self.assertEqual(out['rows'][1]['net_profit'], -500)
+        out = self.ok(self.c.get('/api/leaderboard?order=net_profit'))
+        self.assertEqual([r['name'] for r in out['rows']], ['Eric', 'Adam'])
+        r = self.c.get('/api/leaderboard?order=bogus')
+        self.assertEqual(r.status_code, 400)
+
+    def test_leaderboard_before_any_history(self):
+        out = self.ok(self.c.get('/api/leaderboard'))
+        self.assertIsNone(out['net_profit_since'])
+        self.assertEqual({r['net_profit'] for r in out['rows']}, {0})
+
+    def test_unwritable_history_reported_but_match_settles(self):
+        os.mkdir(self.hpath)
+        out = self.match(['Rock', 'Mankind'], {'Eric': ('Rock', 10)}, 'Rock')
+        self.assertTrue(out['saved'])
+        self.assertFalse(out['history_saved'])
+        self.assertIn('Could not save the match history', out['history_error'])
+        self.assertIn('Could not save the match history',
+                      out['state']['status']['history']['last_save_error'])
+        self.assertIsNone(out['state']['match'])
+        self.assertEqual(self.users_disk()['Eric']['wrestlebucks'], 1010)
+        out = self.match(['Rock', 'Mankind'], {}, None)
+        self.assertFalse(out['history_saved'])
+
+    def test_shutdown_with_open_match_records_nothing(self):
+        self.ok(self.c.post('/api/match', json={
+            'type': 'One on One', 'wrestlers': ['A', 'B']}))
+        self.session.close()
+        self.assertFalse(os.path.exists(self.hpath))
+
+    def test_corrupt_history_and_start_over(self):
+        self.session.close()
+        self.write_history('{"version": 1, "matches": [')
+        self.c = self.client()
+        st = self.ok(self.c.get('/api/state'))['status']['history']
+        self.assertTrue(st['load_failed'])
+        self.assertTrue(st['can_start_over'])
+        self.assertIn('.corrupt-', st['corrupt_backup'])
+        out = self.match(['Rock', 'Mankind'], {'Eric': ('Rock', 10)}, 'Rock')
+        self.assertTrue(out['saved'])
+        self.assertFalse(out['history_saved'])
+        r = self.c.post('/api/history/start-over', json={})
+        self.assertEqual(r.status_code, 400)
+        out = self.ok(self.c.post('/api/history/start-over',
+                                  json={'confirm': True}))
+        self.assertTrue(out['history_saved'])
+        self.assertFalse(out['state']['status']['history']['load_failed'])
+        self.assertEqual(len(self.history_disk()['matches']), 1)
+
+    def test_history_routes_are_local_only(self):
+        r = self.c.get('/api/history', headers={'host': 'evil.example'})
+        self.assertEqual(r.status_code, 403)
+        r = self.c.post('/api/history/start-over', json={'confirm': True},
+                        headers={'origin': 'http://evil.example'})
+        self.assertEqual(r.status_code, 403)
+        r = self.c.get('/api/leaderboard')
+        self.assertEqual(r.headers['x-frame-options'], 'DENY')
+
+
+if __name__ == '__main__':
+    unittest.main()
