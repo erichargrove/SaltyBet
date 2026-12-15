@@ -69,8 +69,9 @@ Finished matches are logged in a separate file next to the data file: `saltybet_
 - History starts empty with the version that added it: older matches were never stored, so history-based figures (net profit) cover only matches from then on.
 - Players who are deleted keep their past matches in the history, under their name.
 - The history is kept forever; there is no clearing it from the page.
-- It is saved with the same care as the users file (atomic saves, `saltybet_history.json.bak`, symlinks and permissions kept), but money never depends on it: the users file is saved first and on its own. If the history can't be saved, the match is still settled and saved, and the page says the history could not be saved (matches are kept while SaltyBet runs and written with the next match that saves).
+- It is saved with the same care as the users file (atomic saves, `saltybet_history.json.bak`, symlinks and permissions kept), but money never depends on it: the users file is saved first and on its own, and a match goes into the history only once its WrestleBucks are saved in the users file (if that save fails, the match waits for the next one that works; if SaltyBet closes first, the match is in neither file). If the history can't be saved, the match is still settled and saved, and the page says the history could not be saved (matches are kept while SaltyBet runs and written with the next match that saves).
 - If the history file can't be read or is invalid, a copy is kept as `saltybet_history.json.corrupt-<timestamp>`, the page says so, and the file is left alone; betting goes on as usual. **Start a new history** on the page replaces it with a new one (keeping this session's matches).
+- The history has its own lock (`saltybet_history.json.lock`). Two data files can share one history file (for example `saltybet.json` and `saltybet_users.json` in one folder); while one SaltyBet uses it, another one started on the other data file runs with the history turned off and the page says so.
 
 ## Files
 

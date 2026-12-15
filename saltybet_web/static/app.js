@@ -729,13 +729,15 @@ function historyBanners(hs) {
   const out = [];
   if (hs.load_failed) {
     const body = [
-      h("p", {}, "The match history file could not be loaded:"),
+      h("p", {}, hs.disabled ? "The match history file can't be used:" : "The match history file could not be loaded:"),
       h("p", {}, h("code", {}, hs.file)),
       h("p", { class: "detail" }, hs.load_error),
       h("p", {}, "Betting, results and WrestleBucks work as usual (they are saved in the users file). New matches are not written to the history file."),
     ];
     const actions = [];
-    if (hs.can_start_over) {
+    if (hs.disabled) {
+      body.push(h("p", {}, "The match history is turned off until SaltyBet is restarted. Nothing is written to the file, so the matches of this session are not kept."));
+    } else if (hs.can_start_over) {
       body.push(h("p", {}, "A copy of the file was saved as: ", h("code", {}, hs.corrupt_backup)));
       if (!ui.confirmHistoryReset) {
         actions.push(h("button", { class: "btn danger", onclick: () => { ui.confirmHistoryReset = true; renderBanners(); } },

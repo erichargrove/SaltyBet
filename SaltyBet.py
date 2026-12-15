@@ -138,7 +138,8 @@ def clean_name(name, empty_message="Please enter a user name!"):
     """Normalize a name typed by a user, or raise SaltyBetError.
 
     Returns the name NFC-normalized (so the same visible text is always
-    stored the same way) and stripped. Raises SaltyBetError with
+    stored the same way) and stripped; both the typed and the returned
+    name must pass name_problem, so what is stored is always valid. Raises SaltyBetError with
     ``empty_message`` if nothing is left, or the reason from name_problem.
     """
     if not isinstance(name, str):
@@ -149,6 +150,11 @@ def clean_name(name, empty_message="Please enter a user name!"):
     name = unicodedata.normalize('NFC', name).strip()
     if not name:
         raise SaltyBetError(empty_message)
+    # Check the stored form too: stripping can leave a joiner with nothing
+    # after it (e.g. 'é\u200d\u00a0' becomes 'é\u200d').
+    problem = name_problem(name)
+    if problem:
+        raise SaltyBetError(problem)
     return name
 
 
@@ -280,11 +286,13 @@ def history_file_for(data_file):
 
 
 def _user_name_problem(name):
-    """Why a user name in the history file is unusable, or None.
+    """Why a name in the history file is unusable, or None.
 
     The same rule the users file uses (User.from_dict): non-empty text that
-    can be sent to the browser. Older data files may hold names that
-    clean_name would now refuse, and their matches must still load.
+    can be sent to the browser. Used for user, wrestler and match type
+    names alike: files written by older versions may hold names that
+    clean_name would now refuse (such as a wrestler 'é\u200d'), and their
+    matches must still load.
     """
     if not isinstance(name, str) or not name.strip():
         return "must be a non-empty name"
@@ -311,14 +319,13 @@ def _check_history_entry(entry, last_id):
                             f"{', '.join(sorted(expected))}")
     if not isinstance(entry['time'], str) or not entry['time']:
         raise DataFileError(f"{where}: time must be text")
-    if not isinstance(entry['type'], str) or name_problem(entry['type']) \
-            or not entry['type'].strip():
+    if _user_name_problem(entry['type']):
         raise DataFileError(f"{where}: invalid match type")
     wrestlers = entry['wrestlers']
     if not isinstance(wrestlers, list) or len(wrestlers) < 2:
         raise DataFileError(f"{where}: needs at least two wrestlers")
     for w in wrestlers:
-        if not isinstance(w, str) or not w.strip() or name_problem(w):
+        if _user_name_problem(w):
             raise DataFileError(f"{where}: invalid wrestler name {w!r}")
     if len({name_key(w) for w in wrestlers}) != len(wrestlers):
         raise DataFileError(f"{where}: wrestler names repeat")
@@ -375,7 +382,7 @@ class MatchHistory:
     (net 0). Balances and manual balance edits are not recorded.
     """
 
-    def __init__(self, path, new_file_mode=None):
+    def __init__(self, path, new_file_mode=None, load=True):
         self.path = str(path)
         self.new_file_mode = new_file_mode
         self.entries = []
@@ -383,7 +390,24 @@ class MatchHistory:
         self.load_error = None
         self.corrupt_backup = None
         self.last_save_error = None
-        self.load()
+        # Set (with load_failed) when this session must not use the file
+        # at all, e.g. another running SaltyBet holds its lock.
+        self.disabled = False
+        if load:
+            self.load()
+
+    @classmethod
+    def unavailable(cls, path, reason):
+        """A history that never reads or writes ``path`` this session.
+
+        Matches are still kept in memory, but nothing is written and a new
+        history can't be started; ``reason`` is shown to the user.
+        """
+        history = cls(path, load=False)
+        history.load_failed = True
+        history.disabled = True
+        history.load_error = reason
+        return history
 
     # ---------------------------------------------------------- loading
 
@@ -391,8 +415,12 @@ class MatchHistory:
     def _parse(text):
         try:
             data = json.loads(text, object_pairs_hook=_reject_duplicate_keys)
-        except json.JSONDecodeError as e:
-            raise DataFileError(f"Invalid JSON: {e}") from e
+        except (ValueError, RecursionError) as e:
+            # JSONDecodeError is a ValueError; so is a number with too many
+            # digits. Deep nesting raises RecursionError.
+            detail = e if isinstance(e, json.JSONDecodeError) \
+                else f"{type(e).__name__}: {e}"
+            raise DataFileError(f"Invalid JSON: {detail}") from e
         if not isinstance(data, dict) or set(data) != {'version', 'matches'}:
             raise DataFileError('Top level must be an object with "version" '
                                 'and "matches"')
@@ -420,9 +448,11 @@ class MatchHistory:
             with open(self.path, 'r', encoding='utf-8') as f:
                 text = f.read()
             entries = self._parse(text)
-        except (OSError, UnicodeDecodeError, DataFileError) as e:
+        except Exception as e:  # noqa: BLE001 - a bad history never blocks
             self.load_failed = True
-            self.load_error = str(e)
+            self.load_error = (str(e) if isinstance(
+                e, (OSError, UnicodeDecodeError, DataFileError))
+                else f"{type(e).__name__}: {e}")
             self.corrupt_backup = _backup_corrupt(self.path)
             print(f"Could not load the match history {self.path}: {e}")
             return False
@@ -431,7 +461,8 @@ class MatchHistory:
 
     def can_start_over(self):
         """True if a new history may replace the unloadable file (a copy exists)."""
-        return self.load_failed and self.corrupt_backup is not None
+        return (self.load_failed and not self.disabled
+                and self.corrupt_backup is not None)
 
     def start_over(self):
         """Replace an unloadable history file with a new one.
@@ -443,6 +474,9 @@ class MatchHistory:
         if not self.load_failed:
             raise SaltyBetError("The match history loaded fine; there is "
                                 "nothing to start over from.")
+        if self.disabled:
+            raise SaltyBetError(f"The match history can't be used in this "
+                                f"session: {self.load_error}")
         if self.corrupt_backup is None:
             raise SaltyBetError(
                 "A backup copy of the match history could NOT be made, so "
@@ -456,6 +490,10 @@ class MatchHistory:
 
     def save(self):
         """Write the whole history atomically. Returns True on success."""
+        if self.disabled:
+            self.last_save_error = (f"The match history is not written in "
+                                    f"this session: {self.load_error}")
+            return False
         if self.load_failed:
             self.last_save_error = (
                 "The match history file could not be loaded, so it is not "
@@ -481,6 +519,11 @@ class MatchHistory:
         ``{user, wrestler, amount, payout, net}``. The entry stays in
         memory even if the save fails, so the next save writes it.
         """
+        self.add(match, winner, bets, cancelled=cancelled, when=when)
+        return self.save()
+
+    def add(self, match, winner, bets, cancelled=False, when=None):
+        """Append one finished match in memory only (see record)."""
         stamp = when if when is not None else time.time()
         entry = {
             'id': (self.entries[-1]['id'] + 1) if self.entries else 1,
@@ -493,7 +536,6 @@ class MatchHistory:
                                         'payout', 'net')} for b in bets],
         }
         self.entries.append(entry)
-        return self.save()
 
     # ---------------------------------------------------------- reading
 
@@ -557,6 +599,7 @@ class MatchHistory:
             'matches': len(self.entries),
             'since': self.since(),
             'load_failed': self.load_failed,
+            'disabled': self.disabled,
             'load_error': self.load_error,
             'corrupt_backup': self.corrupt_backup,
             'can_start_over': self.can_start_over(),
@@ -678,6 +721,10 @@ class SaltyBet:
         # Whether the last resolve/cancel was written to the history
         # (None: nothing was recorded).
         self.last_history_saved = None
+        # Finished matches waiting for the users file to be saved: the
+        # history only gets a match once the money it moved is on disk,
+        # so the two files never disagree. Entries: record() kwargs.
+        self._pending_history = []
         self._lock_files = []
         try:
             self._open(data_file, lock)
@@ -712,10 +759,33 @@ class SaltyBet:
             if lock:
                 self._acquire_lock()
         if self._lock_files:
-            self._remove_stale_temp_files()
+            self._remove_stale_temp_files(self.data_file)
         self.load_users_from_file()
-        self.history = MatchHistory(self.history_file,
-                                    new_file_mode=self._data_file_mode())
+        self.history = self._open_history(lock)
+
+    def _open_history(self, lock):
+        """Lock and load the match history. Never raises.
+
+        The history has its own lock (``<history file>.lock``): two data
+        files can map to one history file (``saltybet.json`` and
+        ``saltybet_users.json`` both use ``saltybet_history.json``), and
+        each would overwrite the other's matches. If the lock is held, or
+        anything else goes wrong, the history is turned off for this
+        session; betting and the users file are never affected.
+        """
+        path = self.history_file
+        try:
+            if lock:
+                try:
+                    self._acquire_lock(path, what="match history")
+                except SaltyBetError as e:
+                    return MatchHistory.unavailable(path, str(e))
+                self._remove_stale_temp_files(path)
+            return MatchHistory(path, new_file_mode=self._data_file_mode())
+        except Exception as e:  # noqa: BLE001 - history never blocks startup
+            print(f"Could not open the match history {path}: {e}")
+            return MatchHistory.unavailable(
+                path, f"It could not be opened: {type(e).__name__}: {e}")
 
     @property
     def history_file(self):
@@ -760,26 +830,25 @@ class SaltyBet:
                                    prefix=data_path.name + '.', suffix='.tmp')
         return fd, Path(tmp)
 
-    def _remove_stale_temp_files(self):
-        """Delete temp files left by a killed save or migration.
+    def _remove_stale_temp_files(self, path):
+        """Delete temp files left by a killed save or migration of ``path``.
 
-        Only called while holding the lock: every writer holds it, so any
-        temp file that exists now belongs to nobody. Temp files never hold
-        the only copy of anything; the data file is replaced atomically.
+        Only called while holding ``path``'s lock: every writer holds it, so
+        any temp file that exists now belongs to nobody. Temp files never
+        hold the only copy of anything; files are replaced atomically.
         """
-        for path in (self.data_file, self.history_file):
-            data_path = Path(os.path.realpath(path))
-            pattern = self._temp_name_pattern(data_path)
-            try:
-                names = os.listdir(data_path.parent)
-            except OSError:
-                continue
-            for name in names:
-                if pattern.fullmatch(name):
-                    try:
-                        os.unlink(data_path.parent / name)
-                    except OSError:
-                        pass
+        data_path = Path(os.path.realpath(path))
+        pattern = self._temp_name_pattern(data_path)
+        try:
+            names = os.listdir(data_path.parent)
+        except OSError:
+            return
+        for name in names:
+            if pattern.fullmatch(name):
+                try:
+                    os.unlink(data_path.parent / name)
+                except OSError:
+                    pass
 
     def _migrate_legacy_file(self):
         """On first start, copy data written by an older version.
@@ -838,8 +907,10 @@ class SaltyBet:
             print(f"Copied existing user data from {old} to {self.data_file}")
             return
 
-    def _acquire_lock(self):
-        """Hold an exclusive lock on <data_file>.lock for this session.
+    def _acquire_lock(self, path=None, what="data file"):
+        """Hold an exclusive lock on <path>.lock for this session.
+
+        ``path`` defaults to the data file.
 
         Two running instances would each overwrite the other's changes, so
         a second instance on the same data file is refused. The OS drops the
@@ -849,7 +920,8 @@ class SaltyBet:
         it was made read-only), its permissions are repaired; if it still
         can't be opened, LockUnavailableError is raised.
         """
-        lock_path = f"{self.data_file}.lock"
+        path = self.data_file if path is None else path
+        lock_path = f"{path}.lock"
         f = self._open_lock_file(lock_path)
         try:
             if fcntl:
@@ -860,8 +932,8 @@ class SaltyBet:
         except OSError:
             f.close()
             raise AlreadyRunningError(
-                f"SaltyBet is already running with the data file "
-                f"{self.data_file}. Close the other copy first.") from None
+                f"SaltyBet is already running with the {what} "
+                f"{path}. Close the other copy first.") from None
         self._lock_files.append(f)
 
     @staticmethod
@@ -944,7 +1016,30 @@ class SaltyBet:
 
         self.last_save_error = None
         print(f"User data saved to {self.data_file}")
+        self._flush_pending_history()
         return True
+
+    def _flush_pending_history(self):
+        """Write matches whose money is now saved to the history.
+
+        Returns None if nothing was waiting, else whether the history save
+        worked. Never raises: money never depends on the history.
+        """
+        if not self._pending_history:
+            return None
+        pending, self._pending_history = self._pending_history, []
+        try:
+            for kwargs in pending:
+                self.history.add(**kwargs)
+            saved = self.history.save()
+        except Exception as e:  # noqa: BLE001 - logged, settling goes on
+            self.history.last_save_error = (
+                f"Could not record the match in the history: "
+                f"{type(e).__name__}: {e}")
+            print(self.history.last_save_error)
+            saved = False
+        self.last_history_saved = saved
+        return saved
 
     @staticmethod
     def _fsync_dir(directory):
@@ -965,8 +1060,12 @@ class SaltyBet:
         """Parse and validate the data file contents. All or nothing."""
         try:
             data = json.loads(text, object_pairs_hook=_reject_duplicate_keys)
-        except json.JSONDecodeError as e:
-            raise DataFileError(f"Invalid JSON: {e}") from e
+        except (ValueError, RecursionError) as e:
+            # JSONDecodeError is a ValueError; so is a number with too many
+            # digits. Deep nesting raises RecursionError.
+            detail = e if isinstance(e, json.JSONDecodeError) \
+                else f"{type(e).__name__}: {e}"
+            raise DataFileError(f"Invalid JSON: {detail}") from e
         if not isinstance(data, dict):
             raise DataFileError(
                 f"Top level must be an object, got {type(data).__name__}")
@@ -1011,6 +1110,8 @@ class SaltyBet:
         """User confirmed: start over with an empty user list and allow saves."""
         self.users = {}
         self.load_failed = False
+        # Their money was never saved, so their matches never happened.
+        self._pending_history = []
 
     def can_start_over(self):
         """True if "start over" may be offered after a failed load.
@@ -1259,25 +1360,27 @@ class SaltyBet:
         self.bets = {}
         self.last_history_saved = None
         if match and record:
-            self._record_history(match, None, [
+            self._queue_history(match, None, [
                 {'user': user, 'wrestler': bet['wrestler'],
                  'amount': bet['amount'], 'payout': bet['amount'], 'net': 0}
                 for user, bet in cancelled.items()], cancelled=True)
         return cancelled
 
-    def _record_history(self, match, winner, bets, cancelled=False):
-        """Log a finished match. Never raises: money never depends on it."""
-        try:
-            saved = self.history.record(match, winner, bets,
-                                        cancelled=cancelled)
-        except Exception as e:  # noqa: BLE001 - logged, settling goes on
-            self.history.last_save_error = (
-                f"Could not record the match in the history: "
-                f"{type(e).__name__}: {e}")
-            print(self.history.last_save_error)
-            saved = False
-        self.last_history_saved = saved
-        return saved
+    def _queue_history(self, match, winner, bets, cancelled=False):
+        """Queue a finished match for the history (see _pending_history).
+
+        Written by the next successful users file save. A no contest moves
+        no money, so it is written at once, unless matches before it are
+        still waiting (order is kept) or the users file is unloadable
+        (its bettors may not exist once the users start over).
+        """
+        self._pending_history.append({
+            'match': match, 'winner': winner, 'bets': bets,
+            'cancelled': cancelled, 'when': time.time()})
+        if cancelled and len(self._pending_history) == 1 \
+                and not self.load_failed:
+            return self._flush_pending_history()
+        return None
 
     def refill_broke_users(self):
         """Give every broke user (balance <= 0, no open bet) a random hand-out.
@@ -1299,7 +1402,9 @@ class SaltyBet:
         Returns a dict with ``winner``, ``results`` (one dict per bet with
         user, wrestler, amount, won, payout, net, balance), ``refills``,
         ``saved`` (the users file) and ``history_saved`` (the match was
-        logged; see ``history.last_save_error`` when it is False). Raises SaltyBetError if there is no match or the winner
+        logged; see ``history.last_save_error`` when it is False; None when
+        the users file was not saved, so the match waits for the next save
+        that works). Raises SaltyBetError if there is no match or the winner
         is not in it.
         """
         if not self.current_match:
@@ -1308,6 +1413,7 @@ class SaltyBet:
             raise SaltyBetError("Please select a winner from the current match!")
 
         match = self.current_match
+        self.last_history_saved = None
         results = []
         for user_name, bet in self.bets.items():
             user = self.users[user_name]
@@ -1329,9 +1435,12 @@ class SaltyBet:
         self.current_match = None
         self.bets = {}
         refills = self.refill_broke_users()
-        # Money first and on its own: the history write can't affect it.
+        # The history gets the match only once its money is saved (by this
+        # save or, if it fails, the next one that works), so net profit in
+        # the history always matches the users file.
+        self._queue_history(match, winner, results)
         saved = self.save_users_to_file()
-        history_saved = self._record_history(match, winner, results)
+        history_saved = self.last_history_saved if saved else None
         return {'winner': winner, 'results': results, 'refills': refills,
                 'saved': saved, 'history_saved': history_saved}
 
