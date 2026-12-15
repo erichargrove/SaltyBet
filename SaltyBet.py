@@ -421,6 +421,8 @@ class MatchHistory:
         # Set (with load_failed) when this session must not use the file
         # at all, e.g. another running SaltyBet holds its lock.
         self.disabled = False
+        # True while matches in memory are not in the file yet.
+        self.unsaved = False
         if load:
             self.load()
 
@@ -472,6 +474,7 @@ class MatchHistory:
         """
         if not os.path.exists(self.path):
             return True
+        text = None  # stays None if the file can't be read or decoded
         try:
             with open(self.path, 'r', encoding='utf-8') as f:
                 text = f.read()
@@ -501,8 +504,11 @@ class MatchHistory:
         """True if ``text`` (which is no valid history) is a valid users file.
 
         A data file called ``x_history.json`` is where ``x.json`` keeps its
-        history; it must never be replaced by one.
+        history; it must never be replaced by one. False for None (the
+        file could not be read).
         """
+        if text is None:
+            return False
         try:
             SaltyBet._parse_users(text)
         except Exception:  # noqa: BLE001 - not a users file either
@@ -560,6 +566,7 @@ class MatchHistory:
             print(self.last_save_error)
             return False
         self.last_save_error = None
+        self.unsaved = False
         return True
 
     def record(self, match, winner, bets, cancelled=False, when=None):
@@ -573,19 +580,33 @@ class MatchHistory:
         return self.save()
 
     def add(self, match, winner, bets, cancelled=False, when=None):
-        """Append one finished match in memory only (see record)."""
-        stamp = when if when is not None else time.time()
-        entry = {
-            'id': (self.entries[-1]['id'] + 1) if self.entries else 1,
-            'time': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(stamp)),
-            'type': match['type'],
-            'wrestlers': list(match['wrestlers']),
-            'winner': None if cancelled else winner,
-            'cancelled': bool(cancelled),
-            'bets': [{k: b[k] for k in ('user', 'wrestler', 'amount',
-                                        'payout', 'net')} for b in bets],
-        }
+        """Append one finished match in memory only (see record).
+
+        Raises DataFileError (and adds nothing) if the entry would not pass
+        the loader's checks: writing it would make the file unloadable.
+        """
+        last_id = self.entries[-1]['id'] if self.entries else 0
+        try:
+            stamp = when if when is not None else time.time()
+            entry = {
+                'id': last_id + 1,
+                'time': time.strftime('%Y-%m-%dT%H:%M:%SZ',
+                                      time.gmtime(stamp)),
+                'type': match['type'],
+                'wrestlers': list(match['wrestlers']),
+                'winner': None if cancelled else winner,
+                'cancelled': bool(cancelled),
+                'bets': [{k: b[k] for k in ('user', 'wrestler', 'amount',
+                                            'payout', 'net')} for b in bets],
+            }
+            _check_history_entry(entry, last_id)
+        except DataFileError:
+            raise
+        except Exception as e:  # noqa: BLE001 - malformed input
+            raise DataFileError(f"Malformed match: {type(e).__name__}: "
+                                f"{e}") from e
         self.entries.append(entry)
+        self.unsaved = True
 
     # ---------------------------------------------------------- reading
 
@@ -1114,18 +1135,30 @@ class SaltyBet:
     def _flush_pending_history(self):
         """Write matches whose money is now saved to the history.
 
-        Returns None if nothing was waiting, else whether the history save
-        worked. Never raises: money never depends on the history.
+        Also retries a history save that failed before (matches in memory
+        but not in the file), so they are not lost if SaltyBet closes
+        before the next match. Returns None if nothing was waiting, else
+        whether the history save worked. Never raises: money never depends
+        on the history.
         """
-        if not self._pending_history:
+        retry = self.history.unsaved and not self.history.load_failed
+        if not self._pending_history and not retry:
             return None
         error = None
         # A match leaves the queue only once it is in the history, so one
-        # that can't be added (and every one after it) waits for the next
-        # save instead of being dropped.
+        # that can't be added for now (and every one after it) waits for
+        # the next save instead of being dropped. One the history can
+        # never hold (it fails the loader's checks) is logged and skipped,
+        # so it can't block the others for good.
         while self._pending_history:
             try:
                 self.history.add(**self._pending_history[0])
+            except DataFileError as e:
+                bad = self._pending_history.pop(0)
+                error = error or e
+                print(f"Skipped a match the history can't hold ({e}): "
+                      f"{bad!r}")
+                continue
             except Exception as e:  # noqa: BLE001 - logged, settling goes on
                 error = e
                 break

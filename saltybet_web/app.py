@@ -214,6 +214,11 @@ class StartOver(BaseModel):
     confirm: bool = False
 
 
+# Longest history filter value accepted (generous: old files may hold long
+# names, but a filter needs no more than this to find them).
+MAX_FILTER_LENGTH = 1000
+
+
 def filter_name(value, what):
     """A history filter name, stripped, or None for no filter.
 
@@ -448,8 +453,9 @@ def create_app(session: GameSession | None = None, data_file=None,
     @app.get("/api/history")
     def history(limit: int = Query(20, ge=1, le=MAX_HISTORY_PAGE),
                 before: int | None = Query(None, ge=1),
-                user: str | None = Query(None),
-                wrestler: str | None = Query(None)):
+                user: str | None = Query(None, max_length=MAX_FILTER_LENGTH),
+                wrestler: str | None = Query(None,
+                                             max_length=MAX_FILTER_LENGTH)):
         with session.lock:
             g = session.require_game()
             user = filter_name(user, "user")

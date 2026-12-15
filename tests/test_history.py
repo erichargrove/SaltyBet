@@ -1070,11 +1070,20 @@ class ReviewFollowUpTests(HistoryTest):
         self.assertIn('Could not save the match history',
                       sb.history.last_save_error)
         self.assertEqual(len(sb.history.entries), 1)  # kept for next save
-        sb.set_balance('Cara', 6)
-        self.assertIsNone(sb.last_history_saved)  # nothing was waiting
+        sb.set_balance('Cara', 6)  # retried, still failing
+        self.assertIs(sb.last_history_saved, False)
         os.rmdir(self.hpath)
-        self.play(sb, ['Kane', 'Edge'], {}, 'Kane')  # written with the next
-        self.assertEqual(len(self.history_disk()['matches']), 2)
+        # The next users save writes it, no new match needed, so closing
+        # now loses nothing.
+        sb.set_balance('Cara', 7)
+        self.assertIs(sb.last_history_saved, True)
+        self.assertIsNone(sb.history.last_save_error)
+        sb.close()
+        self.assertEqual(len(self.history_disk()['matches']), 1)
+        sb = self.make()
+        self.assertEqual(sb.history.net_profit(), {'eric': 10})
+        sb.set_balance('Cara', 8)
+        self.assertIsNone(sb.last_history_saved)  # nothing was waiting
 
     @unittest.skipIf(TestClient is None, "fastapi/httpx not installed")
     def test_deferred_flush_failure_is_in_the_reply(self):
@@ -1094,11 +1103,12 @@ class ReviewFollowUpTests(HistoryTest):
         self.assertIn('Could not save the match history',
                       out['history_error'])
         out = c.put('/api/balances/Cara', json={'amount': 6}).json()
-        self.assertNotIn('history_saved', out)  # nothing was waiting
+        self.assertIs(out['history_saved'], False)  # retried, still failing
         os.rmdir(self.hpath)
-        self.defer(session.game, ['Kane', 'Edge'])
         out = c.put('/api/balances/Cara', json={'amount': 5}).json()
         self.assertIs(out['history_saved'], True)
+        out = c.put('/api/balances/Cara', json={'amount': 4}).json()
+        self.assertNotIn('history_saved', out)  # nothing was waiting
 
     def test_add_raising_mid_flush_keeps_the_rest_waiting(self):
         sb = self.make()
@@ -1127,6 +1137,87 @@ class ReviewFollowUpTests(HistoryTest):
              for m in self.history_disk()['matches']],
             [(1, 'Rock'), (2, 'Kane'), (3, 'Sting')])
         self.assertEqual(sb.history.net_profit(), {'eric': 30})
+
+
+class SecondReviewTests(HistoryTest):
+    """Re-review of #7 at 05048cb."""
+
+    def setUp(self):
+        super().setUp()
+        self.write_users([record('Eric')])
+
+    def test_undecodable_history_is_corrupt_with_start_over(self):
+        with open(self.hpath, 'wb') as f:
+            f.write(b'\xff\xfe')
+        sb = self.make()
+        self.assertTrue(sb.history.load_failed)
+        self.assertFalse(sb.history.disabled)
+        self.assertIn('utf-8', sb.history.load_error)
+        self.assertTrue(sb.history.can_start_over())
+        with open(sb.history.corrupt_backup, 'rb') as f:
+            self.assertEqual(f.read(), b'\xff\xfe')
+
+    def test_unreadable_history_is_corrupt_not_disabled(self):
+        self.write_history({'version': 1, 'matches': []})
+        real_open = open
+
+        def failing_open(path, *a, **kw):
+            if str(path) == self.hpath:
+                raise PermissionError(13, 'Permission denied', path)
+            return real_open(path, *a, **kw)
+
+        with mock.patch('builtins.open', failing_open):
+            sb = self.make()
+        self.assertTrue(sb.history.load_failed)
+        self.assertFalse(sb.history.disabled)
+        self.assertIn('Permission denied', sb.history.load_error)
+
+    def test_invalid_waiting_match_is_skipped_not_blocking(self):
+        sb = self.make()
+        with mock.patch.object(B, '_write_json_atomic',
+                               side_effect=OSError('disk full')):
+            self.play(sb, ['Rock', 'Mankind'], {'Eric': ('Rock', 10)},
+                      'Rock')
+            self.play(sb, ['Kane', 'Edge'], {'Eric': ('Kane', 10)}, 'Kane')
+        # The first waiting match got broken (e.g. by a bug): the history
+        # could never load it, so it must not be written or block others.
+        sb._pending_history[0]['match'] = {'type': 'One on One',
+                                           'wrestlers': ['A\n', 'B']}
+        sb.add_user('Cara')
+        self.assertIs(sb.last_history_saved, False)
+        self.assertIn("invalid wrestler name", sb.history.last_save_error)
+        self.assertEqual(sb._pending_history, [])
+        self.assertEqual(
+            [(m['id'], m['wrestlers'][0])
+             for m in self.history_disk()['matches']], [(1, 'Kane')])
+        sb.set_balance('Cara', 5)  # no warning on every later save
+        self.assertIsNone(sb.last_history_saved)
+        sb.close()
+        self.assertFalse(self.make().history.load_failed)
+
+    def test_add_refuses_entries_the_loader_would_reject(self):
+        sb = self.make()
+        with self.assertRaises(B.DataFileError):
+            sb.history.add({'type': 'One on One', 'wrestlers': ['A', 'a']},
+                           'A', [])
+        with self.assertRaises(B.DataFileError):
+            sb.history.add({'type': 'One on One'}, 'A', [])  # no wrestlers
+        self.assertEqual(sb.history.entries, [])
+        self.assertFalse(sb.history.unsaved)
+
+    @unittest.skipIf(TestClient is None, "fastapi/httpx not installed")
+    def test_filters_have_a_generous_length_cap(self):
+        session = GameSession(data_file=self.path)
+        self.addCleanup(session.close)
+        c = TestClient(create_app(session=session),
+                       base_url='http://127.0.0.1')
+        c.__enter__()
+        self.addCleanup(c.__exit__, None, None, None)
+        for key in ('user', 'wrestler'):
+            r = c.get('/api/history', params={key: 'x' * 1000})
+            self.assertEqual(r.status_code, 200, r.text)
+            r = c.get('/api/history', params={key: 'x' * 1001})
+            self.assertEqual(r.status_code, 400, r.text)
 
 
 if __name__ == '__main__':
