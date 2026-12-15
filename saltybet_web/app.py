@@ -114,10 +114,16 @@ class GameSession:
     def close(self):
         """Call off open bets (no money was taken) and release the lock.
 
-        Not logged as a no contest: the match just never finished.
+        Not logged as a no contest: the match just never finished. Matches
+        the history doesn't have yet (an earlier save failed) are written
+        first; a failure is logged and never stops the close.
         """
         with self.lock:
             if self.game is not None:
+                try:
+                    self.game.save_history_before_close()
+                except Exception:  # noqa: BLE001 - closing must go on
+                    traceback.print_exc()
                 self.game.cancel_match(record=False)
                 self.game.close()
                 self.game = None
@@ -144,6 +150,8 @@ class GameSession:
             "corrupt_backup": g.corrupt_backup if g else None,
             "can_start_over": bool(g and g.can_start_over()),
             "saving_enabled": bool(g and not g.load_failed),
+            # Why adding players, matches, bets and edits are refused.
+            "play_blocked": g.play_blocked() if g else None,
             "last_save_error": g.last_save_error if g else None,
             "migrated_from": self.migrated_from,
             "startup_refills": self.startup_refills,

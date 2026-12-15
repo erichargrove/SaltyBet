@@ -686,13 +686,13 @@ class SettledMoneyOnlyTests(HistoryTest):
                                 'wins': 0}}, f)
         sb = self.make()
         self.assertTrue(sb.load_failed)
-        sb.add_user('Eric')  # memory only: saving is refused
-        out = self.play(sb, ['Rock', 'Mankind'], {'Eric': ('Rock', 1000)},
-                        'Mankind')
-        self.assertFalse(out['saved'])
-        self.assertIsNone(out['history_saved'])
-        self.play(sb, ['Rock', 'Mankind'], {'Eric': ('Rock', 10)})  # cancel
-        self.assertIsNone(sb.last_history_saved)
+        # Nothing can be played: it could never be saved (N6).
+        with self.assertRaisesRegex(B.SaltyBetError, 'saving is disabled'):
+            sb.add_user('Eric')
+        with self.assertRaisesRegex(B.SaltyBetError, 'saving is disabled'):
+            sb.setup_match('One on One', ['Rock', 'Mankind'])
+        self.assertEqual(sb.users, {})
+        self.assertIsNone(sb.current_match)
         self.assertFalse(os.path.exists(self.hpath))
         self.assertEqual(sb.history.net_profit(), {})
         # Starting over drops those users, and their matches with them.
@@ -1218,6 +1218,171 @@ class SecondReviewTests(HistoryTest):
             self.assertEqual(r.status_code, 200, r.text)
             r = c.get('/api/history', params={key: 'x' * 1001})
             self.assertEqual(r.status_code, 400, r.text)
+
+
+@unittest.skipIf(TestClient is None, "fastapi/httpx not installed")
+class CloseRetryTests(HistoryTest):
+    """P5 (B): closing retries matches the history doesn't have yet."""
+
+    def setUp(self):
+        super().setUp()
+        self.write_users([record('Eric')])
+
+    def session(self):
+        session = GameSession(data_file=self.path)
+        self.addCleanup(session.close)
+        return session
+
+    def test_close_writes_a_match_whose_history_save_failed(self):
+        session = self.session()
+        os.mkdir(self.hpath)  # the history can't be written for now
+        out = self.play(session.game, ['Rock', 'Mankind'],
+                        {'Eric': ('Rock', 100)}, 'Rock')
+        self.assertTrue(out['saved'])
+        self.assertFalse(out['history_saved'])
+        self.assertTrue(session.game.history.unsaved)
+        os.rmdir(self.hpath)
+        session.close()
+        self.assertEqual([(m['id'], m['winner'])
+                          for m in self.history_disk()['matches']],
+                         [(1, 'Rock')])
+        sb = self.make()
+        self.assertEqual(sb.leaderboard()[0]['net_profit'], 100)
+
+    def test_close_saves_matches_waiting_for_the_users_file(self):
+        session = self.session()
+        with mock.patch.object(B, '_write_json_atomic',
+                               side_effect=OSError('disk full')):
+            out = self.play(session.game, ['Rock', 'Mankind'],
+                            {'Eric': ('Rock', 100)}, 'Mankind')
+        self.assertFalse(out['saved'])
+        self.assertEqual(len(session.game._pending_history), 1)
+        session.close()
+        self.assertEqual(self.users_disk()['Eric']['wrestlebucks'], 900)
+        self.assertEqual([m['winner'] for m in self.history_disk()['matches']],
+                         ['Mankind'])
+        sb = self.make()
+        self.assertEqual(sb.leaderboard()[0]['net_profit'], -100)
+
+    def test_failed_retry_is_logged_and_close_still_works(self):
+        session = self.session()
+        os.mkdir(self.hpath)
+        self.play(session.game, ['Rock', 'Mankind'],
+                  {'Eric': ('Rock', 100)}, 'Rock')
+        session.game.setup_match('One on One', ['Kane', 'Edge'])
+        with mock.patch('builtins.print') as printed:
+            session.close()
+        self.assertIsNone(session.game)
+        logged = ' '.join(str(c) for c in printed.call_args_list)
+        self.assertIn('could not be saved to the match history', logged)
+        self.assertTrue(os.path.isdir(self.hpath))
+        os.rmdir(self.hpath)
+        self.make()  # the lock was released
+
+    def test_unexpected_error_never_blocks_close(self):
+        session = self.session()
+        with mock.patch.object(B.SaltyBet, '_flush_pending_history',
+                               side_effect=RuntimeError('boom')), \
+                mock.patch('builtins.print'):
+            session.game.history.unsaved = True
+            session.close()
+        self.assertIsNone(session.game)
+        self.make()
+
+    def test_close_writes_nothing_while_users_file_is_unloadable(self):
+        with open(self.path, 'w', encoding='utf-8') as f:
+            f.write('{"Eric": ')
+        session = self.session()
+        self.assertTrue(session.game.load_failed)
+        session.close()
+        self.assertIsNone(session.game)
+        self.assertFalse(os.path.exists(self.hpath))
+        with open(self.path, encoding='utf-8') as f:
+            self.assertEqual(f.read(), '{"Eric": ')
+
+
+class LoadFailedBlocksPlayTests(HistoryTest):
+    """N6: nothing is played while the users file can't be loaded."""
+
+    def setUp(self):
+        super().setUp()
+        with open(self.path, 'w', encoding='utf-8') as f:
+            f.write('{"Eric": ')
+
+    def assertBlocked(self, call, *args, **kw):
+        with self.assertRaisesRegex(B.SaltyBetError,
+                                    'could not be loaded.*Start over'):
+            call(*args, **kw)
+
+    def test_everything_that_changes_users_or_money_is_refused(self):
+        sb = self.make()
+        self.assertTrue(sb.load_failed)
+        self.assertIn('Start over', sb.play_blocked())
+        self.assertBlocked(sb.add_user, 'Eric')
+        self.assertBlocked(sb.setup_match, 'One on One', ['Rock', 'Mankind'])
+        self.assertEqual(sb.users, {})
+        self.assertIsNone(sb.current_match)
+        # A match and user that somehow exist can't be played either.
+        sb.users['Eric'] = B.User('Eric')
+        sb.current_match = {'type': 'One on One',
+                            'wrestlers': ['Rock', 'Mankind']}
+        self.assertBlocked(sb.place_bet, 'Eric', 'Rock', 10)
+        sb.bets['Eric'] = {'wrestler': 'Rock', 'amount': 10}
+        self.assertBlocked(sb.resolve_match, 'Rock')
+        self.assertBlocked(sb.cancel_match)
+        del sb.bets['Eric']
+        self.assertBlocked(sb.set_balance, 'Eric', 5)
+        self.assertBlocked(sb.delete_user, 'Eric')
+        self.assertEqual(sb.users['Eric'].wrestlebucks, 1000)
+        self.assertIsNotNone(sb.current_match)
+        self.assertEqual(sb.history.entries, [])
+        sb.cancel_match(record=False)  # closing always works
+        self.assertIsNone(sb.current_match)
+        self.assertFalse(os.path.exists(self.hpath))
+
+    def test_start_over_unblocks(self):
+        sb = self.make()
+        sb.start_over()
+        self.assertIsNone(sb.play_blocked())
+        self.assertEqual(sb.add_user('Eric'), ('Eric', True))
+        out = self.play(sb, ['Rock', 'Mankind'], {'Eric': ('Rock', 10)},
+                        'Rock')
+        self.assertTrue(out['saved'])
+        self.assertTrue(out['history_saved'])
+
+    def test_without_a_backup_the_reason_says_to_restart(self):
+        with mock.patch.object(B.SaltyBet, '_backup_corrupt_file',
+                               return_value=None):
+            sb = self.make()
+        self.assertNotIn('Start over', sb.play_blocked())
+        with self.assertRaisesRegex(B.SaltyBetError, 'restart'):
+            sb.add_user('Eric')
+
+    @unittest.skipIf(TestClient is None, "fastapi/httpx not installed")
+    def test_api_refuses_with_the_reason(self):
+        session = GameSession(data_file=self.path)
+        self.addCleanup(session.close)
+        c = TestClient(create_app(session=session),
+                       base_url='http://127.0.0.1')
+        c.__enter__()
+        self.addCleanup(c.__exit__, None, None, None)
+        status = c.get('/api/state').json()['status']
+        reason = status['play_blocked']
+        self.assertIn('could not be loaded', reason)
+        for method, url, body in [
+                ('POST', '/api/users', {'name': 'Cara'}),
+                ('POST', '/api/match', {'type': 'One on One',
+                                        'wrestlers': ['Rock', 'Mankind']})]:
+            r = c.request(method, url, json=body)
+            self.assertEqual(r.status_code, 400, r.text)
+            self.assertEqual(r.json()['detail'], reason)
+            self.assertEqual(r.json()['state']['users'], [])
+            self.assertIsNone(r.json()['state']['match'])
+        r = c.post('/api/session/start-over', json={'confirm': True})
+        self.assertIsNone(r.json()['state']['status']['play_blocked'])
+        r = c.post('/api/users', json={'name': 'Cara'})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertTrue(r.json()['saved'])
 
 
 if __name__ == '__main__':

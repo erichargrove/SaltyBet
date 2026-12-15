@@ -341,7 +341,7 @@ function renderBanners() {
     const actions = [];
     if (st.can_start_over) {
       body.push(h("p", {}, "A copy of the file was saved as: ", h("code", {}, st.corrupt_backup)));
-      body.push(h("p", {}, "Nothing is saved until you choose to start over."));
+      body.push(h("p", {}, "Nothing can be played or saved until you choose to start over."));
       if (!ui.confirmStartOver) {
         actions.push(h("button", { class: "btn danger", onclick: () => { ui.confirmStartOver = true; renderBanners(); } },
           "Start over…"));
@@ -359,7 +359,7 @@ function renderBanners() {
     } else {
       body.push(h("p", {}, h("strong", {}, "A backup copy could NOT be made"),
         ", so saving stays disabled for this session and starting over is not offered."));
-      body.push(h("p", {}, "Close SaltyBet, copy the data file above somewhere safe (or fix it), move it out of the way, then restart."));
+      body.push(h("p", {}, "Nothing can be played until then. Close SaltyBet, copy the data file above somewhere safe (or fix it), move it out of the way, then restart."));
     }
     out.push(banner("load-failed", "bad", "Could not load your user data", body, actions, false));
   }
@@ -417,15 +417,18 @@ function renderRoster() {
     h("div", { class: "card-head" }, h("h2", { id: "roster-h" }, "Roster"),
       h("span", { class: "count" }, S.users.length ? `${S.users.length}` : "")));
 
+  const blocked = S.status.play_blocked;
   const form = h("form", { class: "add-user", onsubmit: async (e) => {
     e.preventDefault();
+    if (blocked) { flash(blocked, "error"); return; }
     const input = form.querySelector("input");
     const out = await act("POST", "/api/users", { name: input.value }, (o) => `${o.name} joined with ${bucks(1000)}!`);
     if (out) { const i = document.querySelector('[data-key="new-user"]'); if (i) { i.value = ""; i.focus(); } }
   } },
   h("input", { type: "text", placeholder: "New player name", "aria-label": "New player name",
     maxlength: S.max_name_length, autocomplete: "off", "data-key": "new-user" }),
-  h("button", { class: "btn primary", type: "submit" }, "Add"));
+  h("button", { class: "btn primary", type: "submit", "aria-disabled": blocked ? "true" : null, title: blocked || null }, "Add"),
+  blocked ? playBlockedNote(blocked) : null);
 
   if (!S.users.length) {
     card.append(h("div", { class: "empty" }, h("div", { class: "big" }, "🧑‍🤝‍🧑"),
@@ -498,6 +501,11 @@ function renderRing() {
   return renderMatch();
 }
 
+/** Why nothing can be played (the users file could not be loaded). */
+function playBlockedNote(reason) {
+  return h("p", { class: "blocked-note", role: "alert" }, "⛔ ", reason);
+}
+
 function renderSetup() {
   const types = Object.keys(S.match_types);
   if (!ui.setupType) ui.setupType = types[0];
@@ -525,8 +533,10 @@ function renderSetup() {
       })));
   }
 
+  const blocked = S.status.play_blocked;
   const form = h("form", { class: "setup", onsubmit: async (e) => {
     e.preventDefault();
+    if (blocked) { flash(blocked, "error"); return; }
     const wrestlers = ui.setupNames.slice(0, n).concat(Array(n).fill("")).slice(0, n);
     const out = await act("POST", "/api/match", { type: ui.setupType, wrestlers }, "Match is set. Place your bets!");
     if (out) ui.editingMatch = false, render();
@@ -534,10 +544,12 @@ function renderSetup() {
   chips, inputs,
   h("div", { class: "row-end" },
     editing ? h("button", { type: "button", class: "btn", onclick: () => { ui.editingMatch = false; render(); } }, "Back") : null,
-    h("button", { type: "submit", class: "btn primary big" }, editing ? "Update match" : "Start match")));
+    h("button", { type: "submit", class: "btn primary big", "aria-disabled": blocked ? "true" : null, title: blocked || null },
+      editing ? "Update match" : "Start match")));
 
+  if (blocked) card.append(playBlockedNote(blocked));
   card.append(form);
-  if (!S.users.length) card.append(h("p", { class: "hint muted" }, "Tip: add players in the roster so they can bet."));
+  if (!S.users.length && !blocked) card.append(h("p", { class: "hint muted" }, "Tip: add players in the roster so they can bet."));
   return card;
 }
 
@@ -767,7 +779,7 @@ function historyBanners(hs) {
     out.push(banner("history-load-failed", "bad", "Could not load the match history", body, actions, false));
   } else if (hs.last_save_error) {
     out.push(banner(`history-save:${hs.last_save_error}`, "bad", "Could not save the match history", [
-      h("p", {}, "Matches still settle and WrestleBucks are saved as usual. The missing matches are kept while SaltyBet runs and written with the next match that saves; they are lost if SaltyBet is closed first."),
+      h("p", {}, "Matches still settle and WrestleBucks are saved as usual. The missing matches are kept while SaltyBet runs and written with the next match that saves, or when SaltyBet is closed. If the history still can't be saved then, they are lost."),
       h("p", { class: "detail" }, hs.last_save_error),
     ]));
   }

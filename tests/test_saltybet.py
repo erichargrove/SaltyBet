@@ -939,7 +939,9 @@ class NameValidationTests(TempDirTest):
         with open(sb.corrupt_backup, 'rb') as f:
             self.assertEqual(f.read(), content)
         self.assertFalse(sb.save_users_to_file())
-        sb.add_user('Cara')
+        with self.assertRaises(B.SaltyBetError):
+            sb.add_user('Cara')
+        self.assertEqual(sb.users, {})
         with open(self.path, 'rb') as f:
             self.assertEqual(f.read(), content)
 
