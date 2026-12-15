@@ -1150,6 +1150,11 @@ class SaltyBet:
                 if not self.save_users_to_file():
                     print("Closing: matches waiting for the data file were "
                           "not saved to the match history.")
+                    # Older matches whose money is saved still go in. Not
+                    # _flush_pending_history: it would also write the
+                    # waiting matches, whose money is not on disk.
+                    if self.history.unsaved and not self.history.load_failed:
+                        self.history.save()
                     return False
                 saved = self.last_history_saved
             else:

@@ -1264,6 +1264,37 @@ class CloseRetryTests(HistoryTest):
         sb = self.make()
         self.assertEqual(sb.leaderboard()[0]['net_profit'], -100)
 
+    def test_failed_users_save_at_close_still_retries_older_matches(self):
+        session = self.session()
+        os.mkdir(self.hpath)  # history save fails, money is saved
+        out = self.play(session.game, ['Rock', 'Mankind'],
+                        {'Eric': ('Rock', 100)}, 'Rock')
+        self.assertTrue(out['saved'])
+        self.assertFalse(out['history_saved'])
+        os.rmdir(self.hpath)
+        real_write = B._write_json_atomic
+
+        def users_fail(path, *a, **kw):
+            if os.path.abspath(path) == os.path.abspath(self.path):
+                raise OSError('disk full')
+            return real_write(path, *a, **kw)
+
+        with mock.patch.object(B, '_write_json_atomic', users_fail):
+            out = self.play(session.game, ['Kane', 'Edge'],
+                            {'Eric': ('Kane', 50)}, 'Kane')
+            self.assertFalse(out['saved'])
+            with mock.patch('builtins.print') as printed:
+                self.assertFalse(session.game.save_history_before_close())
+                session.close()
+        self.assertIsNone(session.game)
+        self.assertIn('not saved to the match history',
+                      ' '.join(str(c) for c in printed.call_args_list))
+        # Match 1 (money saved) is in the history; match 2 is in neither.
+        self.assertEqual([(m['id'], m['winner'])
+                          for m in self.history_disk()['matches']],
+                         [(1, 'Rock')])
+        self.assertEqual(self.users_disk()['Eric']['wrestlebucks'], 1100)
+
     def test_failed_retry_is_logged_and_close_still_works(self):
         session = self.session()
         os.mkdir(self.hpath)
@@ -1378,6 +1409,30 @@ class LoadFailedBlocksPlayTests(HistoryTest):
             self.assertEqual(r.json()['detail'], reason)
             self.assertEqual(r.json()['state']['users'], [])
             self.assertIsNone(r.json()['state']['match'])
+        # A user, match and bet that somehow exist can't be played either.
+        g = session.game
+        g.users['Eric'] = B.User('Eric')
+        g.current_match = {'type': 'One on One',
+                           'wrestlers': ['Rock', 'Mankind']}
+        g.bets['Adam'] = {'wrestler': 'Rock', 'amount': 10}
+        g.users['Adam'] = B.User('Adam')
+        for method, url, body in [
+                ('PUT', '/api/bets/Eric', {'wrestler': 'Rock', 'amount': 10}),
+                ('POST', '/api/match/resolve', {'winner': 'Rock'}),
+                ('POST', '/api/match/cancel', None),
+                ('PUT', '/api/balances/Eric', {'amount': 5}),
+                ('DELETE', '/api/users/Eric', None)]:
+            r = c.request(method, url, json=body)
+            self.assertEqual(r.status_code, 400, (url, r.text))
+            self.assertEqual(r.json()['detail'], reason, url)
+        self.assertEqual(g.users['Eric'].wrestlebucks, 1000)
+        self.assertEqual(g.users['Adam'].wrestlebucks, 1000)
+        self.assertNotIn('Eric', g.bets)
+        self.assertIsNotNone(g.current_match)
+        self.assertEqual(g.history.entries, [])
+        g.users = {}
+        g.current_match = None
+        g.bets = {}
         r = c.post('/api/session/start-over', json={'confirm': True})
         self.assertIsNone(r.json()['state']['status']['play_blocked'])
         r = c.post('/api/users', json={'name': 'Cara'})
