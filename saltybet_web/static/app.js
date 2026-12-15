@@ -107,7 +107,9 @@ async function act(method, url, json, okText) {
     const text = okText ? (typeof okText === "function" ? okText(out) : okText) : null;
     if (out && out.saved === false) flash(`Not saved! ${out.save_error || ""}`, "error");
     else if (out && out.history_saved === false) {
-      flash(`${text ? `${text} ` : ""}The match was settled, but it could not be saved to the match history.`, "error");
+      const what = url === "/api/match/resolve" ? "The match was settled, but it"
+        : "A finished match that was waiting for this save";
+      flash(`${text ? `${text} ` : ""}${what} could not be saved to the match history.`, "error");
     } else if (text) flash(text);
     return out;
   } catch (e) {
@@ -729,13 +731,15 @@ function historyBanners(hs) {
   const out = [];
   if (hs.load_failed) {
     const body = [
-      h("p", {}, "The match history file could not be loaded:"),
+      h("p", {}, hs.disabled ? "The match history file can't be used:" : "The match history file could not be loaded:"),
       h("p", {}, h("code", {}, hs.file)),
       h("p", { class: "detail" }, hs.load_error),
       h("p", {}, "Betting, results and WrestleBucks work as usual (they are saved in the users file). New matches are not written to the history file."),
     ];
     const actions = [];
-    if (hs.can_start_over) {
+    if (hs.disabled) {
+      body.push(h("p", {}, "The match history is turned off until SaltyBet is restarted. Nothing is written to the file, so the matches of this session are not kept."));
+    } else if (hs.can_start_over) {
       body.push(h("p", {}, "A copy of the file was saved as: ", h("code", {}, hs.corrupt_backup)));
       if (!ui.confirmHistoryReset) {
         actions.push(h("button", { class: "btn danger", onclick: () => { ui.confirmHistoryReset = true; renderBanners(); } },
