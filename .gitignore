@@ -4,6 +4,7 @@ saltybet_users.json.bak
 saltybet_users.json.tmp
 saltybet_users.json.*.tmp
 saltybet_users.json.lock
+saltybet_users.json.history-lock
 saltybet_users.json.corrupt-*
 temp_saltybet_users.json*
 # The match history (any *_history.json is already ignored by *.json).

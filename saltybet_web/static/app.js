@@ -107,7 +107,9 @@ async function act(method, url, json, okText) {
     const text = okText ? (typeof okText === "function" ? okText(out) : okText) : null;
     if (out && out.saved === false) flash(`Not saved! ${out.save_error || ""}`, "error");
     else if (out && out.history_saved === false) {
-      flash(`${text ? `${text} ` : ""}The match was settled, but it could not be saved to the match history.`, "error");
+      const what = url === "/api/match/resolve" ? "The match was settled, but it"
+        : "A finished match that was waiting for this save";
+      flash(`${text ? `${text} ` : ""}${what} could not be saved to the match history.`, "error");
     } else if (text) flash(text);
     return out;
   } catch (e) {

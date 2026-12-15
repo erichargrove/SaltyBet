@@ -23,8 +23,7 @@ from pydantic import BaseModel, Field
 import SaltyBet as backend
 from SaltyBet import (MATCH_TYPES, MAX_BALANCE, MAX_HISTORY_PAGE,
                       MAX_NAME_LENGTH, AlreadyRunningError,
-                      LockUnavailableError, SaltyBet, SaltyBetError,
-                      clean_name)
+                      LockUnavailableError, SaltyBet, SaltyBetError)
 
 from . import __version__
 
@@ -216,10 +215,19 @@ class StartOver(BaseModel):
 
 
 def filter_name(value, what):
-    """A history filter name cleaned like every other name, or None."""
+    """A history filter name, stripped, or None for no filter.
+
+    Not checked like a new name: the history holds names (from older data
+    files and versions) that clean_name refuses, and every one of them
+    must be usable as a filter.
+    """
     if value is None or not value.strip():
         return None
-    return clean_name(value, f"Please enter a {what} name to filter by.")
+    try:
+        value.encode('utf-8')
+    except UnicodeEncodeError:
+        raise SaltyBetError(f"The {what} filter is not valid text.") from None
+    return value.strip()
 
 
 # ---------------------------------------------------------------------- app
@@ -302,6 +310,13 @@ def create_app(session: GameSession | None = None, data_file=None,
         out = {"state": session.snapshot(), "saved": saved}
         if saved is False:
             out["save_error"] = session.game.last_save_error
+        g = session.game
+        if saved and g is not None and g.last_history_saved is not None:
+            # This save also wrote matches that were waiting for it to the
+            # history (see SaltyBet._flush_pending_history).
+            out["history_saved"] = g.last_history_saved
+            if g.last_history_saved is False:
+                out["history_error"] = g.history.last_save_error
         out.update(extra)
         return out
 
@@ -433,8 +448,8 @@ def create_app(session: GameSession | None = None, data_file=None,
     @app.get("/api/history")
     def history(limit: int = Query(20, ge=1, le=MAX_HISTORY_PAGE),
                 before: int | None = Query(None, ge=1),
-                user: str | None = Query(None, max_length=200),
-                wrestler: str | None = Query(None, max_length=200)):
+                user: str | None = Query(None),
+                wrestler: str | None = Query(None)):
         with session.lock:
             g = session.require_game()
             user = filter_name(user, "user")

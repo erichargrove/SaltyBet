@@ -588,9 +588,10 @@ class HistoryApiTests(HistoryTest):
                        {'limit': 'x'}):
             r = self.c.get('/api/history', params=params)
             self.assertEqual(r.status_code, 400, params)
-        r = self.c.get('/api/history', params={'user': 'a\u200bb'})
-        self.assertEqual(r.status_code, 400)
-        self.assertIn('invisible', r.json()['detail'])
+        # Filters are not checked like new names (see
+        # test_filter_by_names_only_old_files_hold): no match, no error.
+        out = self.ok(self.c.get('/api/history', params={'user': 'a\u200bb'}))
+        self.assertEqual(out['matches'], [])
 
     def test_empty_history(self):
         out = self.ok(self.c.get('/api/history'))
@@ -892,7 +893,8 @@ class HistoryLockTests(HistoryTest):
         b = self.make(other)
         self.assertFalse(a.history.load_failed)
         self.assertTrue(b.history.disabled)
-        self.assertIn('already running', b.history.load_error)
+        self.assertIn('in use by another running SaltyBet',
+                      b.history.load_error)
         self.assertIn(self.hpath, b.history.load_error)
         self.assertFalse(b.history.can_start_over())
         with self.assertRaises(B.SaltyBetError):
@@ -915,19 +917,62 @@ class HistoryLockTests(HistoryTest):
         b = self.make(os.path.join(self.dir, 'saltybet.json'))
         self.assertFalse(b.history.load_failed)
 
-    def test_history_named_like_a_users_file_is_not_overwritten(self):
+    def users_file_named_like_a_history(self):
         # x.json's history is x_history.json, someone else's users file.
         x = os.path.join(self.dir, 'x.json')
         xh = os.path.join(self.dir, 'x_history.json')
         with open(xh, 'w', encoding='utf-8') as f:
             json.dump({'Bob': record('Bob')}, f)
-        users_of_xh = self.make(xh)
-        sb = self.make(x)
+        return x, xh
+
+    def assert_never_used_as_history(self, sb, xh):
         self.assertTrue(sb.history.disabled)
-        self.play(sb, ['Rock', 'Mankind'], {}, 'Rock')
-        users_of_xh.close()
+        self.assertFalse(sb.history.can_start_over())
+        with self.assertRaises(B.SaltyBetError):
+            sb.history.start_over()
+        out = self.play(sb, ['Rock', 'Mankind'], {}, 'Rock')
+        self.assertFalse(out['history_saved'])
+        self.assertEqual([f for f in os.listdir(self.dir) if '.corrupt-' in f],
+                         [])
         with open(xh, encoding='utf-8') as f:
             self.assertEqual(json.load(f), {'Bob': record('Bob')})
+
+    def test_users_file_named_like_a_history_users_file_first(self):
+        x, xh = self.users_file_named_like_a_history()
+        users_of_xh = self.make(xh)
+        sb = self.make(x)
+        self.assert_never_used_as_history(sb, xh)
+        self.assertEqual(list(users_of_xh.users), ['Bob'])
+
+    def test_users_file_named_like_a_history_history_owner_first(self):
+        # Review of #7: x.json first used to offer "Start a new history",
+        # which replaced Bob's users file, and blocked x_history.json.
+        x, xh = self.users_file_named_like_a_history()
+        sb = self.make(x)
+        self.assertIn('users file', sb.history.load_error)
+        self.assert_never_used_as_history(sb, xh)
+        users_of_xh = self.make(xh)  # starts while x.json runs
+        self.assertFalse(users_of_xh.load_failed)
+        users_of_xh.add_user('Cara')
+        with open(xh, encoding='utf-8') as f:
+            self.assertEqual(sorted(json.load(f)), ['Bob', 'Cara'])
+
+    def test_data_file_in_use_as_a_history_is_refused(self):
+        x = os.path.join(self.dir, 'x.json')
+        xh = os.path.join(self.dir, 'x_history.json')
+        sb = self.make(x)
+        self.play(sb, ['Rock', 'Mankind'], {}, 'Rock')  # writes x_history
+        with self.assertRaises(B.AlreadyRunningError) as cm:
+            B.SaltyBet(data_file=xh)
+        self.assertIn('match history of another running SaltyBet',
+                      str(cm.exception))
+        self.assertEqual(len(self.history_disk_at(xh)['matches']), 1)
+        sb.close()
+        self.make(xh).close()  # free once x.json is closed
+
+    def history_disk_at(self, path):
+        with open(path, encoding='utf-8') as f:
+            return json.load(f)
 
     def test_other_instances_history_temp_files_are_kept(self):
         a = self.make()
@@ -937,6 +982,151 @@ class HistoryLockTests(HistoryTest):
         self.make(os.path.join(self.dir, 'saltybet.json'))
         self.assertTrue(os.path.exists(busy))
         a.close()
+
+
+class ReviewFollowUpTests(HistoryTest):
+    """Review of #7: old names, deferred flushes and partial failures."""
+
+    def setUp(self):
+        super().setUp()
+        self.write_users([record('Eric'), record('Old​Timer')])
+
+    def entry(self, eid, wrestlers, user='Eric'):
+        return {'id': eid, 'time': '2026-12-14T10:00:00Z',
+                'type': 'One on One', 'wrestlers': wrestlers,
+                'winner': wrestlers[0], 'cancelled': False,
+                'bets': [{'user': user, 'wrestler': wrestlers[0],
+                          'amount': 5, 'payout': 10, 'net': 5}]}
+
+    def test_invisible_or_multiline_names_are_still_corrupt(self):
+        for bad in ('​', ' ​‍ ', 'A\nB', 'A B', 'A\x00'):
+            with self.subTest(bad=bad):
+                for f in os.listdir(self.dir):
+                    if 'history' in f:
+                        os.remove(os.path.join(self.dir, f))
+                self.write_history({'version': 1, 'matches': [
+                    self.entry(1, [bad, 'B'])]})
+                sb = self.make()
+                self.assertTrue(sb.history.load_failed)
+                self.assertTrue(sb.history.can_start_over())
+                sb.close()
+
+    def test_names_only_old_files_hold_still_load(self):
+        for ok in ('é‍', 'Old​Timer', '👨‍👩‍👧',
+                   'Rey Jr'):
+            with self.subTest(ok=ok):
+                for f in os.listdir(self.dir):
+                    if 'history' in f:
+                        os.remove(os.path.join(self.dir, f))
+                self.write_history({'version': 1, 'matches': [
+                    self.entry(1, [ok, 'B'])]})
+                sb = self.make()
+                self.assertFalse(sb.history.load_failed,
+                                 sb.history.load_error)
+                sb.close()
+
+    @unittest.skipIf(TestClient is None, "fastapi/httpx not installed")
+    def test_filter_by_names_only_old_files_hold(self):
+        self.write_history({'version': 1, 'matches': [
+            self.entry(1, ['é‍', 'B']),
+            self.entry(2, ['Rock', 'Kane'], user='Old​Timer'),
+            self.entry(3, ['Sting', 'Vader'])]})
+        session = GameSession(data_file=self.path)
+        self.addCleanup(session.close)
+        c = TestClient(create_app(session=session),
+                       base_url='http://127.0.0.1')
+        c.__enter__()
+        self.addCleanup(c.__exit__, None, None, None)
+        names = c.get('/api/history').json()['names']
+        for user in names['users']:
+            r = c.get('/api/history', params={'user': user})
+            self.assertEqual(r.status_code, 200, (user, r.text))
+            self.assertTrue(r.json()['matches'], user)
+        for wrestler in names['wrestlers']:
+            r = c.get('/api/history', params={'wrestler': wrestler})
+            self.assertEqual(r.status_code, 200, (wrestler, r.text))
+            self.assertTrue(r.json()['matches'], wrestler)
+        r = c.get('/api/history', params={'wrestler': ' É‍ '})
+        self.assertEqual([m['id'] for m in r.json()['matches']], [1])
+        r = c.get('/api/history', params={'user': 'old​timer'})
+        self.assertEqual([m['id'] for m in r.json()['matches']], [2])
+
+    def defer(self, sb, *matches):
+        """Play ``matches`` while the users file can't be saved."""
+        with mock.patch.object(B, '_write_json_atomic',
+                               side_effect=OSError('disk full')):
+            for wrestlers in matches:
+                out = self.play(sb, wrestlers, {'Eric': (wrestlers[0], 10)},
+                                wrestlers[0])
+                self.assertFalse(out['saved'])
+
+    def test_history_save_failing_during_a_deferred_flush(self):
+        sb = self.make()
+        self.defer(sb, ['Rock', 'Mankind'])
+        os.mkdir(self.hpath)  # the history can't be written
+        name, saved = sb.add_user('Cara')
+        self.assertTrue(saved)
+        self.assertIs(sb.last_history_saved, False)
+        self.assertIn('Could not save the match history',
+                      sb.history.last_save_error)
+        self.assertEqual(len(sb.history.entries), 1)  # kept for next save
+        sb.set_balance('Cara', 6)
+        self.assertIsNone(sb.last_history_saved)  # nothing was waiting
+        os.rmdir(self.hpath)
+        self.play(sb, ['Kane', 'Edge'], {}, 'Kane')  # written with the next
+        self.assertEqual(len(self.history_disk()['matches']), 2)
+
+    @unittest.skipIf(TestClient is None, "fastapi/httpx not installed")
+    def test_deferred_flush_failure_is_in_the_reply(self):
+        session = GameSession(data_file=self.path)
+        self.addCleanup(session.close)
+        c = TestClient(create_app(session=session),
+                       base_url='http://127.0.0.1')
+        c.__enter__()
+        self.addCleanup(c.__exit__, None, None, None)
+        self.defer(session.game, ['Rock', 'Mankind'])
+        os.mkdir(self.hpath)
+        r = c.post('/api/users', json={'name': 'Cara'})
+        self.assertEqual(r.status_code, 200, r.text)
+        out = r.json()
+        self.assertTrue(out['saved'])
+        self.assertIs(out['history_saved'], False)
+        self.assertIn('Could not save the match history',
+                      out['history_error'])
+        out = c.put('/api/balances/Cara', json={'amount': 6}).json()
+        self.assertNotIn('history_saved', out)  # nothing was waiting
+        os.rmdir(self.hpath)
+        self.defer(session.game, ['Kane', 'Edge'])
+        out = c.put('/api/balances/Cara', json={'amount': 5}).json()
+        self.assertIs(out['history_saved'], True)
+
+    def test_add_raising_mid_flush_keeps_the_rest_waiting(self):
+        sb = self.make()
+        self.defer(sb, ['Rock', 'Mankind'], ['Kane', 'Edge'],
+                   ['Sting', 'Vader'])
+        real_add = sb.history.add
+        calls = []
+
+        def add(**kw):
+            calls.append(kw['match']['wrestlers'][0])
+            if len(calls) == 2:
+                raise RuntimeError('boom')
+            return real_add(**kw)
+
+        with mock.patch.object(sb.history, 'add', side_effect=add):
+            sb.add_user('Cara')
+        self.assertIs(sb.last_history_saved, False)
+        self.assertIn('boom', sb.history.last_save_error)
+        self.assertEqual(
+            [m['wrestlers'][0] for m in self.history_disk()['matches']],
+            ['Rock'])
+        sb.set_balance('Cara', 5)  # the next save writes the other two
+        self.assertIs(sb.last_history_saved, True)
+        self.assertEqual(
+            [(m['id'], m['wrestlers'][0])
+             for m in self.history_disk()['matches']],
+            [(1, 'Rock'), (2, 'Kane'), (3, 'Sting')])
+        self.assertEqual(sb.history.net_profit(), {'eric': 30})
 
 
 if __name__ == '__main__':
