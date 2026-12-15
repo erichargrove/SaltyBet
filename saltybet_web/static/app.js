@@ -453,13 +453,14 @@ function renderRoster() {
       renderMoney(u),
       confirming
         ? h("div", { class: "confirm-del" },
-            h("span", {}, `Delete ${u.name} (${bucks(u.wrestlebucks)})?`),
-            h("button", { class: "btn danger small", "data-key": `del-yes:${u.name}`,
-              onclick: async () => {
-                ui.confirmDelete = null;
-                await act("DELETE", `/api/users/${enc(u.name)}`, undefined, `${u.name} was deleted.`);
-              } }, "Delete"),
-            h("button", { class: "btn small", onclick: () => { ui.confirmDelete = null; render(); } }, "Keep"))
+            h("span", { class: "confirm-del-text" }, `Delete ${u.name} (${bucks(u.wrestlebucks)})?`),
+            h("div", { class: "confirm-del-actions" },
+              h("button", { class: "btn danger small", "data-key": `del-yes:${u.name}`,
+                onclick: async () => {
+                  ui.confirmDelete = null;
+                  await act("DELETE", `/api/users/${enc(u.name)}`, undefined, `${u.name} was deleted.`);
+                } }, "Delete"),
+              h("button", { class: "btn small", onclick: () => { ui.confirmDelete = null; render(); } }, "Keep")))
         : h("button", {
             class: "icon-btn del", "aria-label": `Delete ${u.name}`,
             title: u.delete_blocked || `Delete ${u.name}`,
