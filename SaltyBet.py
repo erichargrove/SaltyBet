@@ -1132,6 +1132,42 @@ class SaltyBet:
         self._flush_pending_history()
         return True
 
+    def save_history_before_close(self):
+        """Retry writing matches the history doesn't have yet. Never raises.
+
+        Called before closing: matches whose history save failed earlier
+        (``history.unsaved``) or that are still waiting in
+        ``_pending_history`` would otherwise be lost. Pending matches wait
+        for their money to be saved, so the users file is saved first (it
+        holds that money in memory). Returns None if nothing was waiting,
+        else whether everything was written; failures are printed.
+        """
+        try:
+            if self.load_failed or self.history is None:
+                # Nothing can be saved; the waiting matches never happened.
+                return None
+            if self._pending_history:
+                if not self.save_users_to_file():
+                    print("Closing: matches waiting for the data file were "
+                          "not saved to the match history.")
+                    # Older matches whose money is saved still go in. Not
+                    # _flush_pending_history: it would also write the
+                    # waiting matches, whose money is not on disk.
+                    if self.history.unsaved and not self.history.load_failed:
+                        self.history.save()
+                    return False
+                saved = self.last_history_saved
+            else:
+                saved = self._flush_pending_history()
+            if saved is False:
+                print("Closing: some matches could not be saved to the "
+                      "match history.")
+            return saved
+        except Exception as e:  # noqa: BLE001 - closing must go on
+            print(f"Closing: could not save the match history: "
+                  f"{type(e).__name__}: {e}")
+            return False
+
     def _flush_pending_history(self):
         """Write matches whose money is now saved to the history.
 
@@ -1249,6 +1285,31 @@ class SaltyBet:
         # Their money was never saved, so their matches never happened.
         self._pending_history = []
 
+    def play_blocked(self):
+        """Why nothing may be played or changed right now, or None.
+
+        While the users file could not be loaded nothing can be saved, so
+        new players, matches, bets, results and edits would all be lost
+        (and their matches would be in the history with money that never
+        existed). Everything that changes users or money is refused until
+        the user starts over (acknowledge_load_failure).
+        """
+        if not self.load_failed:
+            return None
+        reason = ("Your user data could not be loaded and saving is "
+                  "disabled, so nothing can be played or changed.")
+        if self.can_start_over():
+            return (f"{reason} Start over, or close SaltyBet, fix the data "
+                    f"file and restart.")
+        return (f"{reason} Close SaltyBet, fix the data file or move it out "
+                f"of the way, then restart.")
+
+    def _require_playable(self):
+        """Raise SaltyBetError while play_blocked() gives a reason."""
+        reason = self.play_blocked()
+        if reason is not None:
+            raise SaltyBetError(reason)
+
     def can_start_over(self):
         """True if "start over" may be offered after a failed load.
 
@@ -1286,8 +1347,10 @@ class SaltyBet:
         differ from every existing name ignoring case.
         Returns ``(name, saved)``: the stored name and whether the save
         worked (see ``last_save_error``). Raises SaltyBetError if the name
-        is rejected; nothing is saved then.
+        is rejected, or while the users file could not be loaded (see
+        play_blocked); nothing is saved then.
         """
+        self._require_playable()
         name = clean_name(name)
         if len(name) > MAX_NAME_LENGTH:
             raise SaltyBetError(
@@ -1312,10 +1375,7 @@ class SaltyBet:
         if name in self.bets:
             return (f"User '{name}' has an open bet on the current match. "
                     "Resolve or cancel the match before deleting them.")
-        if self.load_failed:
-            return ("Users can't be deleted while saving is disabled because "
-                    "the data file could not be loaded.")
-        return None
+        return self.play_blocked()
 
     def delete_user(self, name):
         """Delete the user called exactly ``name`` and save.
@@ -1353,10 +1413,7 @@ class SaltyBet:
             return (f"User '{name}' has an open bet on the current match. "
                     "Resolve or cancel the match before changing their "
                     "WrestleBucks.")
-        if self.load_failed:
-            return ("Balances can't be changed while saving is disabled "
-                    "because the data file could not be loaded.")
-        return None
+        return self.play_blocked()
 
     def set_balance(self, name, amount):
         """Set ``name``'s WrestleBucks to ``amount`` and save.
@@ -1399,8 +1456,10 @@ class SaltyBet:
         """Set up a new match. Refused while bets are open on the current one.
 
         Returns the new match dict. Raises SaltyBetError if the input is
-        invalid or bets are still open.
+        invalid, bets are still open or the users file could not be loaded
+        (see play_blocked).
         """
+        self._require_playable()
         if self.bets:
             raise SaltyBetError(
                 "Bets are open on the current match. Resolve or cancel it "
@@ -1426,6 +1485,7 @@ class SaltyBet:
         (side and stake); otherwise a second bet is refused.
         Raises SaltyBetError if the bet is not allowed.
         """
+        self._require_playable()
         if not self.current_match:
             raise SaltyBetError("No match is currently set up!")
         if user_name not in self.users:
@@ -1490,7 +1550,11 @@ class SaltyBet:
         match is logged in the history as a no contest;
         ``last_history_saved`` says whether that was saved. Shutting down
         passes ``record=False``: closing the app is not a no contest.
+        Refused (SaltyBetError) while the users file could not be loaded,
+        except with ``record=False``, so closing always works.
         """
+        if record:
+            self._require_playable()
         match, cancelled = self.current_match, self.bets
         self.current_match = None
         self.bets = {}
@@ -1541,8 +1605,10 @@ class SaltyBet:
         logged; see ``history.last_save_error`` when it is False; None when
         the users file was not saved, so the match waits for the next save
         that works). Raises SaltyBetError if there is no match or the winner
-        is not in it.
+        is not in it, or while the users file could not be loaded (see
+        play_blocked).
         """
+        self._require_playable()
         if not self.current_match:
             raise SaltyBetError("No match to resolve!")
         if winner not in self.current_match['wrestlers']:

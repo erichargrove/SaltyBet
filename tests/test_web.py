@@ -384,8 +384,8 @@ class StartupApiTests(WebTest):
         self.assertTrue(os.path.exists(st['corrupt_backup']))
         self.assertIn('Confirm', self.error(
             c.post('/api/session/start-over', json={})))
-        out = self.ok(c.post('/api/users', json={'name': 'Cara'}))
-        self.assertFalse(out['saved'])
+        self.assertIn('saving is disabled',
+                      self.error(c.post('/api/users', json={'name': 'Cara'})))
         with open(self.path) as f:
             self.assertEqual(f.read(), '{"Eric": ')
         st = self.ok(c.post('/api/session/start-over',
