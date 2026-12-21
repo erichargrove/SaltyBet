@@ -72,6 +72,8 @@ class GameSession:
         self.migrated_from = None
         self.startup_refills = []
         self.last_result = None
+        # Set by the launcher: stops the server (the page's Quit button).
+        self.on_quit = None
         self.open()
 
     @property
@@ -156,6 +158,7 @@ class GameSession:
             "migrated_from": self.migrated_from,
             "startup_refills": self.startup_refills,
             "history": g.history.status() if g else None,
+            "can_quit": self.on_quit is not None,
         }
 
     def snapshot(self):
@@ -246,12 +249,16 @@ def filter_name(value, what):
 # ---------------------------------------------------------------------- app
 
 def create_app(session: GameSession | None = None, data_file=None,
-               allowed_hosts=LOCAL_HOSTS) -> FastAPI:
+               allowed_hosts=LOCAL_HOSTS, on_quit=None) -> FastAPI:
     """Build the app. ``session`` defaults to a new GameSession on
-    ``data_file`` (None: the backend's default location)."""
+    ``data_file`` (None: the backend's default location). ``on_quit`` is
+    called (with no arguments) when the page asks the server to stop;
+    without it the Quit button is not offered."""
     owns_session = session is None
     if session is None:
         session = GameSession(data_file=data_file)
+    if on_quit is not None:
+        session.on_quit = on_quit
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -347,6 +354,18 @@ def create_app(session: GameSession | None = None, data_file=None,
     def health():
         return {"app": APP_ID, "version": __version__,
                 "data_file": session.data_file, "ready": session.game is not None}
+
+    @app.post("/api/quit")
+    def quit_app():
+        # Only stops the server: the launcher then closes the session (open
+        # bets are called off, no money was taken) and releases the lock.
+        if session.on_quit is None:
+            return JSONResponse(
+                {"detail": "This copy of SaltyBet can't be stopped from the "
+                           "page. Stop it where it was started (Ctrl+C)."},
+                status_code=409)
+        session.on_quit()
+        return {"stopping": True}
 
     @app.get("/api/state")
     def state():

@@ -25,6 +25,21 @@ except ImportError:  # Windows
 DATA_FILE_NAME = "saltybet_users.json"
 
 
+def _say(*args):
+    """Print a message, replacing characters the console can't show.
+
+    A Windows console often uses a code page such as cp1252, which has no
+    emoji: printing a user named "Zoë 🥊" would raise UnicodeEncodeError
+    and break whatever was being done (a save, a close).
+    """
+    stream = sys.stdout
+    text = ' '.join(map(str, args))
+    encoding = getattr(stream, 'encoding', None)
+    if encoding:
+        text = text.encode(encoding, 'replace').decode(encoding, 'replace')
+    print(text)
+
+
 # Number of wrestlers/teams in each match type.
 MATCH_TYPES = {
     "One on One": 2,
@@ -244,7 +259,7 @@ def _backup_corrupt(path):
     try:
         shutil.copy2(path, backup)
     except OSError as e:
-        print(f"Could not back up {path}: {e}")
+        _say(f"Could not back up {path}: {e}")
         return None
     return backup
 
@@ -487,14 +502,14 @@ class MatchHistory:
                     f"{self.path} is a SaltyBet users file, not a match "
                     f"history, so it is never read or written as one. Use "
                     f"a data file whose history file name is free.")
-                print(self.load_error)
+                _say(self.load_error)
                 return False
             self.load_failed = True
             self.load_error = (str(e) if isinstance(
                 e, (OSError, UnicodeDecodeError, DataFileError))
                 else f"{type(e).__name__}: {e}")
             self.corrupt_backup = _backup_corrupt(self.path)
-            print(f"Could not load the match history {self.path}: {e}")
+            _say(f"Could not load the match history {self.path}: {e}")
             return False
         self.entries = entries
         return True
@@ -563,7 +578,7 @@ class MatchHistory:
         except Exception as e:  # noqa: BLE001 - reported, never fatal
             self.last_save_error = (f"Could not save the match history to "
                                     f"{self.path}: {e}")
-            print(self.last_save_error)
+            _say(self.last_save_error)
             return False
         self.last_save_error = None
         self.unsaved = False
@@ -820,7 +835,7 @@ class SaltyBet:
                         raise
                     # The target location can't even hold a lock file, so
                     # it can't hold the data either: use the old file.
-                    print(f"Can't use {self.data_file}; using {old} directly.")
+                    _say(f"Can't use {self.data_file}; using {old} directly.")
                     self.data_file = str(old)
                     self._acquire_lock()
                 else:
@@ -843,7 +858,7 @@ class SaltyBet:
                         f"file now. Close that copy first, or pick another "
                         f"data file."))
             except LockUnavailableError as e:
-                print(f"Could not lock {self.data_file} against use as a "
+                _say(f"Could not lock {self.data_file} against use as a "
                       f"match history: {e}")
             self._remove_stale_temp_files(self.data_file)
         self.load_users_from_file()
@@ -882,7 +897,7 @@ class SaltyBet:
                 self._release_lock(held)
             return history
         except Exception as e:  # noqa: BLE001 - history never blocks startup
-            print(f"Could not open the match history {path}: {e}")
+            _say(f"Could not open the match history {path}: {e}")
             return MatchHistory.unavailable(
                 path, f"It could not be opened: {type(e).__name__}: {e}")
 
@@ -991,10 +1006,10 @@ class SaltyBet:
                     raise  # KeyboardInterrupt etc.: retried on next start.
                 if os.path.exists(self.data_file):
                     # Someone else's copy finished: that is the data now.
-                    print(f"Could not copy {old} to {self.data_file}: {e}. "
+                    _say(f"Could not copy {old} to {self.data_file}: {e}. "
                           f"It exists now, so it is used.")
                     return
-                print(f"Could not copy {old} to {self.data_file}: {e}. "
+                _say(f"Could not copy {old} to {self.data_file}: {e}. "
                       f"Using {old} directly.")
                 self.data_file = str(old)
                 if self._lock_files:
@@ -1003,7 +1018,7 @@ class SaltyBet:
                     self._acquire_lock()
                 return
             self.migrated_from = str(old)
-            print(f"Copied existing user data from {old} to {self.data_file}")
+            _say(f"Copied existing user data from {old} to {self.data_file}")
             return
 
     def _acquire_lock(self, path=None, suffix='.lock', busy_message=None):
@@ -1124,11 +1139,11 @@ class SaltyBet:
             _write_json_atomic(self.data_file, users_data)
         except Exception as e:
             self.last_save_error = f"Could not save to {self.data_file}: {e}"
-            print(self.last_save_error)
+            _say(self.last_save_error)
             return False
 
         self.last_save_error = None
-        print(f"User data saved to {self.data_file}")
+        _say(f"User data saved to {self.data_file}")
         self._flush_pending_history()
         return True
 
@@ -1148,7 +1163,7 @@ class SaltyBet:
                 return None
             if self._pending_history:
                 if not self.save_users_to_file():
-                    print("Closing: matches waiting for the data file were "
+                    _say("Closing: matches waiting for the data file were "
                           "not saved to the match history.")
                     # Older matches whose money is saved still go in. Not
                     # _flush_pending_history: it would also write the
@@ -1160,11 +1175,11 @@ class SaltyBet:
             else:
                 saved = self._flush_pending_history()
             if saved is False:
-                print("Closing: some matches could not be saved to the "
+                _say("Closing: some matches could not be saved to the "
                       "match history.")
             return saved
         except Exception as e:  # noqa: BLE001 - closing must go on
-            print(f"Closing: could not save the match history: "
+            _say(f"Closing: could not save the match history: "
                   f"{type(e).__name__}: {e}")
             return False
 
@@ -1192,7 +1207,7 @@ class SaltyBet:
             except DataFileError as e:
                 bad = self._pending_history.pop(0)
                 error = error or e
-                print(f"Skipped a match the history can't hold ({e}): "
+                _say(f"Skipped a match the history can't hold ({e}): "
                       f"{bad!r}")
                 continue
             except Exception as e:  # noqa: BLE001 - logged, settling goes on
@@ -1208,7 +1223,7 @@ class SaltyBet:
             self.history.last_save_error = (
                 f"Could not record the match in the history: "
                 f"{type(error).__name__}: {error}")
-            print(self.history.last_save_error)
+            _say(self.history.last_save_error)
             saved = False
         self.last_history_saved = saved
         return saved
@@ -1255,7 +1270,7 @@ class SaltyBet:
         Returns True if the file was loaded (or did not exist).
         """
         if not os.path.exists(self.data_file):
-            print(f"No existing user data found at {self.data_file}. "
+            _say(f"No existing user data found at {self.data_file}. "
                   "Starting fresh!")
             return True
 
@@ -1267,11 +1282,11 @@ class SaltyBet:
             self.load_failed = True
             self.load_error = str(e)
             self.corrupt_backup = self._backup_corrupt_file()
-            print(f"Could not load {self.data_file}: {e}")
+            _say(f"Could not load {self.data_file}: {e}")
             return False
 
         self.users = users
-        print(f"Loaded {len(self.users)} users from {self.data_file}")
+        _say(f"Loaded {len(self.users)} users from {self.data_file}")
         return True
 
     def _backup_corrupt_file(self):
@@ -1361,7 +1376,7 @@ class SaltyBet:
                 raise SaltyBetError(f"User '{existing}' already exists!")
 
         self.users[name] = User(name)
-        print(f"User '{name}' added with 1000 WrestleBucks!")
+        _say(f"User '{name}' added with 1000 WrestleBucks!")
         return name, self.save_users_to_file()
 
     def can_delete_user(self, name):
@@ -1398,7 +1413,7 @@ class SaltyBet:
         if not self.save_users_to_file():
             self.users = before
             return False
-        print(f"User '{name}' deleted.")
+        _say(f"User '{name}' deleted.")
         return True
 
     def can_set_balance(self, name):
@@ -1446,7 +1461,7 @@ class SaltyBet:
         if not self.save_users_to_file():
             user.wrestlebucks = before
             return False
-        print(f"User '{name}' now has {amount} WrestleBucks "
+        _say(f"User '{name}' now has {amount} WrestleBucks "
               f"(was {before}).")
         return True
 

@@ -341,12 +341,13 @@ class LocationTests(HistoryTest):
     """The history goes next to whatever data file is used."""
 
     def test_history_name_for_data_file(self):
-        self.assertEqual(B.history_file_for('/x/saltybet_users.json'),
-                         '/x/saltybet_history.json')
-        self.assertEqual(B.history_file_for('/x/test.json'),
-                         '/x/test_history.json')
-        self.assertEqual(B.history_file_for('/x/data'),
-                         '/x/data_history.json')
+        x = os.path.join(os.sep, 'x')  # /x, or \\x on Windows
+        for data, history in [('saltybet_users.json', 'saltybet_history.json'),
+                              ('test.json', 'test_history.json'),
+                              ('data', 'data_history.json')]:
+            with self.subTest(data=data):
+                self.assertEqual(B.history_file_for(os.path.join(x, data)),
+                                 os.path.join(x, history))
 
     def test_custom_data_file_via_env(self):
         custom = os.path.join(self.dir, 'sub', 'mine.json')

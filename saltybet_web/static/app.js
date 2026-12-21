@@ -85,6 +85,8 @@ const ui = {
   balanceNote: null,          // {name, text}: inline message under a player
   tab: "match",               // match | leaderboard | history (kept in the URL hash)
   confirmHistoryReset: false,
+  confirmQuit: false,
+  stopped: false,             // the server was stopped with Quit
 };
 const TABS = ["match", "leaderboard", "history"];
 let flashTimer = null;
@@ -275,8 +277,10 @@ function renderBalanceNote(u) {
 // ------------------------------------------------------------------- render
 
 function render() {
+  if (ui.stopped) return;
   const st = S.status;
   document.getElementById("data-file").textContent = st.data_file;
+  document.getElementById("quit").hidden = !st.can_quit;
   const pill = document.getElementById("save-pill");
   pill.hidden = !st.ready;
   pill.className = `pill ${st.saving_enabled ? "good" : "bad"}`;
@@ -324,8 +328,10 @@ function banner(key, kind, title, body, actions = [], dismissable = true) {
 }
 
 function renderBanners() {
+  if (ui.stopped) return;
   const st = S.status;
   const out = [];
+  if (ui.confirmQuit && st.can_quit) out.push(quitBanner());
   if (ui.editMode) {
     out.push(banner("edit-mode", "edit", "✏️ Edit mode", [
       h("p", {}, "Click a player's WrestleBucks in the roster to change it. Enter saves, Esc cancels."),
@@ -401,13 +407,60 @@ function renderBlocked() {
         : "The data file could not be opened."),
     h("p", { class: "detail" }, st.lock_error || st.startup_error),
     h("p", {}, "Data file: ", h("code", {}, st.data_file)),
-    locked ? h("p", { class: "muted" }, "Close the other copy (another SaltyBet window or terminal), then try again.") : null,
+    locked ? h("p", { class: "muted" }, "Quit the other copy (its Quit button, or Ctrl+C in its terminal), then try again.") : null,
     noLock ? h("p", { class: "muted" }, "Make sure the folder of the data file (and the .lock file in it) can be written to, then try again.") : null,
     h("button", { class: "btn primary", onclick: () => act("POST", "/api/session/retry", undefined,
       (o) => o.state.status.ready ? "Data file opened." : null).then((o) => {
         if (o && !o.state.status.ready) flash(locked ? "Still in use by another copy." : "Still can't open the data file.", "error");
       }) }, "Try again"),
   );
+}
+
+// --------------------------------------------------------------------- quit
+
+function quitBanner() {
+  const openBets = !!S.match && S.users.some((u) => u.bet);
+  return banner("quit", "info", "Quit SaltyBet?", [
+    h("p", {}, "This stops SaltyBet. Start it again to keep playing."),
+    openBets ? h("p", {}, "The open bets on this match are called off (no money was taken).") : null,
+  ], [
+    h("button", { class: "btn danger", "data-key": "quit-yes", onclick: quit }, "Quit"),
+    h("button", { class: "btn", onclick: () => { ui.confirmQuit = false; renderBanners(); } }, "Keep playing"),
+  ], false);
+}
+
+async function quit() {
+  if (ui.busy) return;
+  ui.busy = true;
+  try {
+    await api("POST", "/api/quit");
+  } catch (e) {
+    flash(e.message, "error");
+    return;
+  } finally {
+    ui.busy = false;
+  }
+  ui.stopped = true;
+  document.getElementById("quit").hidden = true;
+  document.getElementById("tabs").hidden = true;
+  document.getElementById("banners").replaceChildren();
+  document.getElementById("save-pill").hidden = true;
+  document.getElementById("app").replaceChildren(h("section", { class: "card blocked" },
+    h("div", { class: "blocked-icon", "aria-hidden": "true" }, "👋"),
+    h("h2", {}, "SaltyBet has stopped"),
+    h("p", {}, "You can close this tab."),
+    h("p", { class: "muted" }, "To play again, start SaltyBet again.")));
+}
+
+function setupQuit() {
+  document.getElementById("quit").addEventListener("click", () => {
+    if (!S || ui.stopped) return;
+    ui.confirmQuit = true;
+    renderBanners();
+    window.scrollTo(0, 0);
+    const yes = document.querySelector('[data-key="quit-yes"]');
+    if (yes) yes.focus();
+  });
 }
 
 // ------------------------------------------------------------------- roster
@@ -1042,4 +1095,5 @@ async function load() {
 setupThemes();
 setupEditToggle();
 setupTabs();
+setupQuit();
 load();
