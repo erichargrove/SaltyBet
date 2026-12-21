@@ -71,8 +71,12 @@ def main(argv=None):
                     str(ROOT / "packaging" / "saltybet.spec")],
                    check=True, cwd=ROOT)
     if not args.no_test:
-        subprocess.run([sys.executable, str(ROOT / "packaging" / "smoke_test.py"),
-                        str(executable())], check=True)
+        cmd = [sys.executable, str(ROOT / "packaging" / "smoke_test.py"),
+               str(executable())]
+        if sys.platform == "darwin":
+            # Also open the bundle the way Finder does.
+            cmd += ["--app", str(DIST / "SaltyBet.app")]
+        subprocess.run(cmd, check=True)
     out = archive()
     print(f"Built {out}")
     return 0

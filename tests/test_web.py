@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 import urllib.request
 import warnings
 from pathlib import Path
@@ -606,6 +607,8 @@ class FramingTests(WebTest):
 class LockFileApiTests(WebTest):
     """N4: without a lock file the game is blocked, not run unlocked."""
 
+    @unittest.skipIf(os.name == 'nt', 'needs a folder chmod can make '
+                     'unwritable (POSIX only)')
     def test_no_lock_file_blocks_the_game(self):
         # N4: the app used to run unlocked, so updates could be lost.
         if os.geteuid() == 0:
@@ -671,32 +674,98 @@ class LauncherTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, d, True)
         return os.path.join(d, 'users.json')
 
-    def test_quit_stops_the_server_and_releases_the_lock(self):
-        path = self.temp_data_file()
+    def start_server(self, path):
+        """Run the launcher (main) on ``path`` in a thread; return
+        (base url, thread, result list, printed lines)."""
         lines = []
         result = []
-        with mock.patch.dict(os.environ, {'SALTYBET_DATA_FILE': path}), \
-                mock.patch('builtins.print',
-                           side_effect=lambda *a, **k: lines.append(' '.join(map(str, a)))):
-            t = threading.Thread(target=lambda: result.append(
-                web_main.main(['--no-browser', '--port', '0'])), daemon=True)
-            t.start()
-            deadline = time.monotonic() + 10
-            url = None
-            while url is None and time.monotonic() < deadline and t.is_alive():
-                url = next((ln.split()[4] for ln in lines
-                            if ln.startswith('SaltyBet is running at')), None)
-                time.sleep(0.02)
-            self.assertIsNotNone(url, lines)
-            req = urllib.request.Request(url + 'api/quit', method='POST', data=b'')
+        env = mock.patch.dict(os.environ, {'SALTYBET_DATA_FILE': path})
+        printed = mock.patch('builtins.print', side_effect=lambda *a, **k:
+                             lines.append(' '.join(map(str, a))))
+        # No old data: a saltybet_users.json in the current folder (this
+        # repo's) would be copied in on first start.
+        legacy = mock.patch.object(B, 'legacy_data_files', return_value=[])
+        for p in (env, printed, legacy):
+            p.start()
+            self.addCleanup(p.stop)
+        t = threading.Thread(target=lambda: result.append(
+            web_main.main(['--no-browser', '--port', '0'])), daemon=True)
+        t.start()
+        deadline = time.monotonic() + 10
+        url = None
+        while url is None and time.monotonic() < deadline and t.is_alive():
+            url = next((ln.split()[4] for ln in lines
+                        if ln.startswith('SaltyBet is running at')), None)
+            time.sleep(0.02)
+        self.assertIsNotNone(url, lines)
+        return url, t, result, lines
+
+    def call(self, url, method='GET', body=None):
+        data = b'' if body is None else json.dumps(body).encode()
+        req = urllib.request.Request(
+            url, method=method, data=None if method == 'GET' else data,
+            headers={'Content-Type': 'application/json'})
+        try:
             with urllib.request.urlopen(req, timeout=5) as r:
-                self.assertEqual(json.load(r), {'stopping': True})
-            t.join(10)
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            with e:
+                self.fail(f'{method} {url}: {e.code} {e.read().decode()}')
+
+    def quit(self, url, t, result):
+        self.assertEqual(self.call(url + 'api/quit', 'POST'), {'stopping': True})
+        t.join(10)
         self.assertFalse(t.is_alive(), 'server did not stop')
         self.assertEqual(result, [0])
+
+    def test_quit_stops_the_server_and_releases_the_lock(self):
+        path = self.temp_data_file()
+        url, t, result, lines = self.start_server(path)
+        self.quit(url, t, result)
         self.assertIn('SaltyBet stopped.', lines)
+        # The server is gone: the page then shows "SaltyBet has stopped".
+        with self.assertRaises(OSError):
+            urllib.request.urlopen(url + 'api/health', timeout=2)
         # The lock is free again: another copy can open the data file.
         B.SaltyBet(data_file=path).close()
+
+    def test_quit_calls_off_open_bets(self):
+        # The Quit banner promises: open bets are called off, no money taken.
+        path = self.temp_data_file()
+        url, t, result, _ = self.start_server(path)
+        for name in ('Eric', 'Cara'):
+            self.call(url + 'api/users', 'POST', {'name': name})
+        self.call(url + 'api/match', 'POST',
+                  {'type': 'One on One', 'wrestlers': ['Rock', 'Kane']})
+        self.call(url + 'api/bets/Eric', 'PUT', {'wrestler': 'Rock', 'amount': 300})
+        state = self.call(url + 'api/bets/Cara', 'PUT',
+                          {'wrestler': 'Kane', 'amount': 1000})['state']
+        self.assertTrue(all(u['bet'] for u in state['users']), state['users'])
+        self.quit(url, t, result)
+        sb = B.SaltyBet(data_file=path)
+        self.addCleanup(sb.close)
+        self.assertIsNone(sb.current_match)
+        self.assertEqual({n: u.wrestlebucks for n, u in sb.users.items()},
+                         {'Eric': 1000, 'Cara': 1000})
+        self.assertEqual({n: (u.wins, u.losses) for n, u in sb.users.items()},
+                         {'Eric': (0, 0), 'Cara': (0, 0)})
+        # Not logged as a match (no contest or otherwise): it never finished.
+        self.assertEqual(sb.history.entries, [])
+
+    def test_page_shows_stopped_screen_after_quit(self):
+        # The page itself can't run here; check what it relies on: the Quit
+        # request answers {"stopping": true} (test above) and the served
+        # script has the stopped screen behind a successful Quit.
+        session = GameSession(data_file=self.temp_data_file())
+        self.addCleanup(session.close)
+        c = TestClient(create_app(session=session, on_quit=mock.Mock()),
+                       base_url='http://127.0.0.1')
+        js = c.get('/static/app.js')
+        self.assertEqual(js.status_code, 200)
+        quit_fn = js.text[js.text.index('async function quit()'):]
+        quit_fn = quit_fn[:quit_fn.index('\nfunction ')]
+        self.assertLess(quit_fn.index('await api("POST", "/api/quit")'),
+                        quit_fn.index('SaltyBet has stopped'))
 
     def test_no_console_logs_to_a_file_next_to_the_data_file(self):
         path = self.temp_data_file()
@@ -715,6 +784,72 @@ class LauncherTests(unittest.TestCase):
             text = f.read()
         self.assertIn('SaltyBet started', text)
         self.assertIn('hello from a windowed build\nan error\n', text)
+
+    def test_log_file_that_cannot_be_opened_drops_output(self):
+        # Its folder can't be made (a file is in the way): output goes
+        # nowhere instead of crashing a windowed build.
+        d = os.path.dirname(self.temp_data_file())
+        blocker = os.path.join(d, 'not_a_folder')
+        open(blocker, 'w').close()
+        with mock.patch.object(web_main.backend, 'default_data_file',
+                               return_value=os.path.join(blocker, 'users.json')), \
+                mock.patch.object(sys, 'stdout', None), \
+                mock.patch.object(sys, 'stderr', None):
+            self.assertIsNone(web_main.log_to_file_if_no_console())
+            out = sys.stdout
+            self.assertIsNotNone(out)
+            self.assertIs(sys.stderr, out)
+            print('dropped')
+            print('Zoë 🥊', file=sys.stderr)
+        out.close()
+        self.assertEqual(os.listdir(d), ['not_a_folder'])
+
+    def test_big_log_is_trimmed_at_start(self):
+        path = self.temp_data_file()
+        log = os.path.join(os.path.dirname(path), 'saltybet.log')
+        with open(log, 'w', encoding='utf-8', newline='\n') as f:
+            for i in range(70000):
+                f.write(f'old line {i:05}\n')  # 1,050,000 bytes
+        with mock.patch.dict(os.environ, {'SALTYBET_DATA_FILE': path}), \
+                mock.patch.object(sys, 'stdout', None), \
+                mock.patch.object(sys, 'stderr', None):
+            web_main.log_to_file_if_no_console()
+            out = sys.stdout
+        out.close()
+        self.assertLess(os.path.getsize(log), web_main.LOG_KEEP_BYTES + 200)
+        with open(log, encoding='utf-8') as f:
+            lines = f.read().splitlines()
+        # The newest part is kept, from a line start, then this start.
+        self.assertEqual(lines[0], '(older lines removed)')
+        self.assertRegex(lines[1], r'^old line \d{5}$')
+        self.assertEqual(lines[-2], 'old line 69999')
+        self.assertIn('SaltyBet started', lines[-1])
+
+    def test_small_log_is_kept(self):
+        path = self.temp_data_file()
+        log = os.path.join(os.path.dirname(path), 'saltybet.log')
+        with open(log, 'w', encoding='utf-8') as f:
+            f.write('earlier run\n')
+        with mock.patch.dict(os.environ, {'SALTYBET_DATA_FILE': path}), \
+                mock.patch.object(sys, 'stdout', None), \
+                mock.patch.object(sys, 'stderr', None):
+            web_main.log_to_file_if_no_console()
+            out = sys.stdout
+        out.close()
+        with open(log, encoding='utf-8') as f:
+            self.assertTrue(f.read().startswith('earlier run\n--- SaltyBet started'))
+
+    def test_console_that_cannot_show_emoji_does_not_crash(self):
+        # A Windows console is often cp1252: no emoji.
+        import io
+        raw = io.BytesIO()
+        console = io.TextIOWrapper(raw, encoding='cp1252')
+        with mock.patch.object(sys, 'stdout', console), \
+                mock.patch.object(sys, 'stderr', console):
+            web_main.make_console_output_safe()
+            print('Zo\xeb \U0001F94A joined')
+            console.flush()
+        self.assertIn(b'Zo\xeb ? joined', raw.getvalue())
 
     def test_console_output_is_left_alone(self):
         out, err = sys.stdout, sys.stderr

@@ -25,7 +25,7 @@ Download the file for your computer from the project's GitHub **Releases** page,
 - **macOS** (`SaltyBet-<version>-macos-arm64.zip`, Apple Silicon Macs): unzip and move `SaltyBet.app` to Applications. The app isn't signed by Apple, so the first time **right-click** it, choose **Open**, then **Open** again (on newer macOS, if there is no Open button: try to open it once, then go to System Settings > Privacy & Security and click **Open Anyway**). It has no Dock icon: it runs in your browser.
 - **Linux** (`SaltyBet-<version>-linux-x64.tar.gz`): unpack (`tar xzf SaltyBet-*.tar.gz`) and run `SaltyBet/SaltyBet`.
 
-Keep the whole unpacked folder together: the program needs the files next to it. Starting SaltyBet while it is already running just opens it in the browser again. Without a console (Windows and macOS), messages go to `saltybet.log` next to the data file (see [Data storage](#data-storage)).
+Keep the whole unpacked folder together: the program needs the files next to it. Starting SaltyBet while it is already running just opens it in the browser again. Without a console (Windows and macOS), messages go to `saltybet.log` next to the data file, trimmed when it gets over about 1 MB (see [Data storage](#data-storage)).
 
 ## Setup (from source)
 
@@ -109,7 +109,7 @@ The downloads are built with [PyInstaller](https://pyinstaller.org). PyInstaller
 
 This builds `dist/SaltyBet/` (`dist/SaltyBet.app` on macOS), runs `packaging/smoke_test.py` on the built program (it starts it without a console on a temporary data file, checks the page, static files, saving, a second launch, Quit and the lock), then packs it as `dist/SaltyBet-<version>-<os>-<arch>.zip` (`.tar.gz` on Linux). `--no-test` skips the smoke test.
 
-GitHub Actions (`.github/workflows/build.yml`) runs the tests, builds and smoke tests on Windows, macOS and Linux for pull requests that touch the app. Pushing a version tag (for example `git tag v2.1.0 && git push origin v2.1.0`) also publishes the three downloads and their SHA-256 checksums as a GitHub Release. Bump `__version__` in `saltybet_web/__init__.py` and `version` in `pyproject.toml` first.
+GitHub Actions (`.github/workflows/build.yml`) runs the tests, builds and smoke tests on Windows, macOS and Linux for pull requests that touch the app. Pushing a version tag (for example `git tag v2.1.0 && git push origin v2.1.0`) also publishes the three downloads and their SHA-256 checksums as a GitHub Release. Bump `__version__` in `saltybet_web/__init__.py` and `version` in `pyproject.toml` first: the release fails if either does not match the tag. Re-running a release job replaces its downloads.
 
 - The builds are not code-signed (see the SmartScreen and Gatekeeper notes under [Download and run](#download-and-run-no-python-needed)).
 - The macOS build is for Apple Silicon only; the Linux build runs on distributions at least as new as Ubuntu 22.04.

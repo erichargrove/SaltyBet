@@ -53,6 +53,17 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+      - name: Tag matches the version
+        # A v2.1.0 tag must release the code that says it is 2.1.0 (the
+        # download names and /api/health report __version__).
+        run: |
+          version=$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' saltybet_web/__init__.py)
+          project=$(sed -n 's/^version = "\(.*\)"$/\1/p' pyproject.toml)
+          if [ "v$version" != "$GITHUB_REF_NAME" ] || [ "v$project" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match __version__ ($version, saltybet_web/__init__.py) and version ($project, pyproject.toml)"
+            exit 1
+          fi
       - uses: actions/download-artifact@v4
         with:
           path: out
@@ -62,4 +73,10 @@ jobs:
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" out/* --repo "$GITHUB_REPOSITORY" --title "SaltyBet $GITHUB_REF_NAME" --generate-notes
+        # A re-run replaces the downloads of the release it already made.
+        run: |
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" out/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" out/* --repo "$GITHUB_REPOSITORY" --title "SaltyBet $GITHUB_REF_NAME" --generate-notes
+          fi

@@ -20,6 +20,16 @@ sys.path.insert(0, ROOT)
 
 import SaltyBet as B  # noqa: E402
 
+WINDOWS = os.name == 'nt'
+# chmod on Windows only sets the read-only attribute on files and does
+# nothing to folders, so tests of POSIX permission bits can't run there.
+POSIX_MODES = 'POSIX file modes and folder permissions (not on Windows)'
+
+
+def running_as_root():
+    """Root ignores file permissions (os.geteuid is POSIX only)."""
+    return hasattr(os, 'geteuid') and os.geteuid() == 0
+
 
 def record(name, bucks=1000, wins=0, losses=0):
     return {'name': name, 'wrestlebucks': bucks, 'wins': wins,
@@ -368,6 +378,19 @@ class AddUserTests(TempDirTest):
         self.sb.close()
         sb = self.make()
         self.assertIn('Zoë 🥊', sb.users)
+
+    def test_unicode_name_on_a_console_without_emoji(self):
+        # A Windows console is often cp1252: printing the name must not
+        # raise UnicodeEncodeError (and so fail the add after saving).
+        import io
+        raw = io.BytesIO()
+        console = io.TextIOWrapper(raw, encoding='cp1252')
+        with mock.patch.object(sys, 'stdout', console):
+            self.assertEqual(self.sb.add_user('Zo\xeb \U0001F94A'),
+                             ('Zo\xeb \U0001F94A', True))
+            console.flush()
+        self.assertIn(b"User 'Zo\xeb ?' added", raw.getvalue())
+        self.assertIn('Zo\xeb \U0001F94A', self.disk())
 
     def test_save_failure_is_reported(self):
         with mock.patch.object(B.os, 'replace', side_effect=OSError('ro')):
@@ -1036,8 +1059,9 @@ class MigrationRaceTests(TempDirTest):
         sb.close()
         B.SaltyBet(data_file=self.legacy).close()
 
+    @unittest.skipIf(WINDOWS, POSIX_MODES)
     def test_unwritable_target_dir_uses_locked_legacy_file(self):
-        if os.geteuid() == 0:
+        if running_as_root():
             self.skipTest('root ignores permissions')
         parent = os.path.dirname(self.target)
         os.makedirs(parent)
@@ -1082,7 +1106,7 @@ class LockFileTests(TempDirTest):
 
     def setUp(self):
         super().setUp()
-        if os.geteuid() == 0:
+        if running_as_root():
             self.skipTest('root ignores permissions')
         self.write({'Eric': record('Eric')})
 
@@ -1098,6 +1122,8 @@ class LockFileTests(TempDirTest):
         b = self.make()
         self.assertIn('FromA', b.users)
 
+    @unittest.skipIf(WINDOWS, 'a read-only handle can only be locked on '
+                     'POSIX (flock); Windows needs the chmod repair')
     def test_lock_file_that_cannot_be_repaired_is_locked_read_only(self):
         open(self.path + '.lock', 'w').close()
         os.chmod(self.path + '.lock', 0o444)
@@ -1107,6 +1133,7 @@ class LockFileTests(TempDirTest):
                 B.SaltyBet(data_file=self.path)
         self.assertIsNotNone(a._lock_file)
 
+    @unittest.skipIf(WINDOWS, POSIX_MODES)
     def test_no_lock_file_possible_refuses_to_start(self):
         os.chmod(self.dir, 0o555)
         self.addCleanup(os.chmod, self.dir, 0o755)
@@ -1140,6 +1167,7 @@ class SymlinkAndModeTests(TempDirTest):
         self.assertEqual(sorted(os.listdir(real_dir)),
                          ['real.json', 'real.json.bak'])
 
+    @unittest.skipIf(WINDOWS, POSIX_MODES)
     def test_file_mode_is_kept(self):
         self.write({'Eric': record('Eric')})
         os.chmod(self.path, 0o600)
@@ -1150,6 +1178,7 @@ class SymlinkAndModeTests(TempDirTest):
         sb.add_user('Dee')
         self.assertEqual(stat.S_IMODE(os.stat(self.path).st_mode), 0o640)
 
+    @unittest.skipIf(WINDOWS, POSIX_MODES)
     def test_new_file_gets_the_usual_mode(self):
         old = os.umask(0o022)
         self.addCleanup(os.umask, old)

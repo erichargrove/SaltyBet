@@ -1,4 +1,6 @@
-"""Smoke test a built SaltyBet: python packaging/smoke_test.py <executable>
+"""Smoke test a built SaltyBet:
+
+    python packaging/smoke_test.py <executable> [--app SaltyBet.app]
 
 Runs the real built program (not Python) on a temporary data file and
 checks that it serves the page and its static files, saves a player,
@@ -8,6 +10,10 @@ request and releases the data file lock. Exits non-zero on failure.
 It is started without a console (no stdout/stderr), as when the app is
 double-clicked, so a crash on missing output streams shows up here; its
 output then goes to saltybet.log next to the data file.
+
+On macOS, --app also opens the app bundle the way Finder does (``open``,
+through LaunchServices) and checks that the server comes up, saves to the
+data file and stops with Quit.
 """
 
 from __future__ import annotations
@@ -97,7 +103,53 @@ def quit_and_wait(base, proc):
     assert code == 0, f"exit code {code}"
 
 
+def open_app(app, port, data_file):
+    """Open the .app bundle like a double-click: ``open`` hands it to
+    LaunchServices, which starts it with launchd's environment (so the data
+    file is passed with --env) and no terminal. ``-W`` makes ``open`` wait
+    until the app quits; ``-n`` starts a new copy even if one is running."""
+    return subprocess.Popen(
+        ["open", "-n", "-W", "--env", f"SALTYBET_DATA_FILE={data_file}",
+         str(app), "--args", "--no-browser", "--port", str(port)],
+        stdin=subprocess.DEVNULL)
+
+
+def check_app_bundle(app):
+    tmp = Path(tempfile.mkdtemp(prefix="saltybet_smoke_app_"))
+    data_file = tmp / "users.json"
+    env = {"SALTYBET_DATA_FILE": str(data_file)}  # for log_text
+    port = free_port()
+    base = f"http://127.0.0.1:{port}/"
+    proc = open_app(app, port, data_file)
+    try:
+        health = wait_ready(base, proc, env)
+        assert health["ready"], health
+        assert health["data_file"] == str(data_file), health
+        api(base + "api/users", "POST", {"name": "Bundle"})
+        assert "Bundle" in data_file.read_text(encoding="utf-8")
+        print("ok: the .app opened with open(1) serves the page and saves")
+        quit_and_wait(base, proc)
+        try:
+            api(base + "api/health")
+        except OSError:
+            pass
+        else:
+            raise AssertionError("the .app still answers after Quit")
+        print("ok: the .app stops with Quit")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        # open -W was killed or the app hung: make sure it is gone.
+        subprocess.run(["pkill", "-f", str(app / "Contents" / "MacOS")],
+                       check=False)
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main(argv):
+    app = None
+    if len(argv) == 4 and argv[2] == "--app":
+        app = Path(argv[3]).resolve()
+        argv = argv[:2]
     if len(argv) != 2:
         print(__doc__)
         return 2
@@ -155,6 +207,8 @@ def main(argv):
 
         assert "SaltyBet stopped." in log_text(env), log_text(env)
         print("ok: with no console, output goes to saltybet.log")
+        if app is not None:
+            check_app_bundle(app)
         print("SMOKE TEST PASSED")
         return 0
     finally:
