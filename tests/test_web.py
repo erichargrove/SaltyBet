@@ -10,8 +10,12 @@ import shutil
 import socket
 import sys
 import tempfile
+import threading
+import time
 import unittest
+import urllib.request
 import warnings
+from pathlib import Path
 from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -625,8 +629,98 @@ class LockFileApiTests(WebTest):
         self.assertFalse(st['lock_unavailable'])
 
 
+class QuitApiTests(WebTest):
+    """The page's Quit button stops the server through the launcher."""
+
+    def quit_client(self, on_quit):
+        session = GameSession(data_file=self.path)
+        self.addCleanup(session.close)
+        c = TestClient(create_app(session=session, on_quit=on_quit),
+                       base_url='http://127.0.0.1')
+        c.__enter__()
+        self.addCleanup(c.__exit__, None, None, None)
+        return c
+
+    def test_not_offered_without_a_launcher(self):
+        c = self.client()
+        self.assertFalse(self.ok(c.get('/api/state'))['status']['can_quit'])
+        self.assertIn("can't be stopped", self.error(c.post('/api/quit'), 409))
+
+    def test_quit_calls_the_launcher(self):
+        on_quit = mock.Mock()
+        c = self.quit_client(on_quit)
+        self.assertTrue(self.ok(c.get('/api/state'))['status']['can_quit'])
+        self.assertEqual(self.ok(c.post('/api/quit')), {'stopping': True})
+        on_quit.assert_called_once_with()
+
+    def test_other_sites_cant_quit(self):
+        on_quit = mock.Mock()
+        c = self.quit_client(on_quit)
+        r = c.post('/api/quit', headers={'origin': 'http://evil.example'})
+        self.assertEqual(r.status_code, 403)
+        self.assertEqual(c.post('/api/quit', headers={'host': 'evil.example'})
+                         .status_code, 403)
+        on_quit.assert_not_called()
+
+
 @unittest.skipIf(TestClient is None, "web dependencies not installed")
 class LauncherTests(unittest.TestCase):
+
+    def temp_data_file(self):
+        d = tempfile.mkdtemp(prefix='saltybet_web_test_')
+        self.addCleanup(shutil.rmtree, d, True)
+        return os.path.join(d, 'users.json')
+
+    def test_quit_stops_the_server_and_releases_the_lock(self):
+        path = self.temp_data_file()
+        lines = []
+        result = []
+        with mock.patch.dict(os.environ, {'SALTYBET_DATA_FILE': path}), \
+                mock.patch('builtins.print',
+                           side_effect=lambda *a, **k: lines.append(' '.join(map(str, a)))):
+            t = threading.Thread(target=lambda: result.append(
+                web_main.main(['--no-browser', '--port', '0'])), daemon=True)
+            t.start()
+            deadline = time.monotonic() + 10
+            url = None
+            while url is None and time.monotonic() < deadline and t.is_alive():
+                url = next((ln.split()[4] for ln in lines
+                            if ln.startswith('SaltyBet is running at')), None)
+                time.sleep(0.02)
+            self.assertIsNotNone(url, lines)
+            req = urllib.request.Request(url + 'api/quit', method='POST', data=b'')
+            with urllib.request.urlopen(req, timeout=5) as r:
+                self.assertEqual(json.load(r), {'stopping': True})
+            t.join(10)
+        self.assertFalse(t.is_alive(), 'server did not stop')
+        self.assertEqual(result, [0])
+        self.assertIn('SaltyBet stopped.', lines)
+        # The lock is free again: another copy can open the data file.
+        B.SaltyBet(data_file=path).close()
+
+    def test_no_console_logs_to_a_file_next_to_the_data_file(self):
+        path = self.temp_data_file()
+        log = os.path.join(os.path.dirname(path), 'saltybet.log')
+        with mock.patch.dict(os.environ, {'SALTYBET_DATA_FILE': path}), \
+                mock.patch.object(sys, 'stdout', None), \
+                mock.patch.object(sys, 'stderr', None):
+            self.assertEqual(web_main.log_to_file_if_no_console(), Path(log))
+            out = sys.stdout
+            self.assertIs(sys.stderr, out)
+            print('hello from a windowed build')
+            print('an error', file=sys.stderr)
+            self.assertFalse(out.isatty())
+        out.close()
+        with open(log, encoding='utf-8') as f:
+            text = f.read()
+        self.assertIn('SaltyBet started', text)
+        self.assertIn('hello from a windowed build\nan error\n', text)
+
+    def test_console_output_is_left_alone(self):
+        out, err = sys.stdout, sys.stderr
+        self.assertIsNone(web_main.log_to_file_if_no_console())
+        self.assertIs(sys.stdout, out)
+        self.assertIs(sys.stderr, err)
 
     def test_bind_falls_back_to_a_free_port(self):
         taken = web_main.bind(0)
