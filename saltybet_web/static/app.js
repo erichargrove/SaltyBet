@@ -658,9 +658,13 @@ function renderBetRow(u, m, corner) {
   const d = drafts[u.name] || {};
   const placed = !!u.bet;
   const broke = u.stakes.all_in <= 0;
+  let rowAction = false;
+  let rowActionTimer = null;
 
   const submit = (patch) => {
-    const next = { ...d, ...patch };
+    // Always build on the latest draft: typing in the stake box and then
+    // choosing a side/quick stake can happen before the page re-renders.
+    const next = { ...(drafts[u.name] || d), ...patch };
     drafts[u.name] = next;
     if (next.wrestler && Number.isInteger(next.amount) && next.amount > 0) {
       act("PUT", `/api/bets/${enc(u.name)}`, { wrestler: next.wrestler, amount: next.amount },
@@ -668,30 +672,77 @@ function renderBetRow(u, m, corner) {
     } else render();
   };
 
+  const parseStake = (text) => {
+    const raw = text.trim().replace(/[$,\s]/g, "");
+    if (!raw) return { amount: null };
+    if (!/^[0-9]+$/.test(raw)) return { error: "Please enter a whole number, e.g. 100!" };
+    const amount = parseInt(raw, 10);
+    if (!Number.isSafeInteger(amount)) return { error: "That stake is too big!" };
+    return { amount };
+  };
+
+  const commitStake = (text) => {
+    const parsed = parseStake(text);
+    if (parsed.error) { flash(parsed.error, "error"); return; }
+    submit({ amount: parsed.amount });
+  };
+
+  // Clicking a side or quick-stake button blurs the stake box first. Its
+  // change handler must not place a bet on the old side before the click can
+  // pick the new one; the click itself reads the typed stake and submits both.
+  const markRowAction = () => {
+    rowAction = true;
+    clearTimeout(rowActionTimer);
+    rowActionTimer = setTimeout(() => { rowAction = false; }, 1000);
+  };
+  const clearRowAction = () => {
+    rowAction = false;
+    clearTimeout(rowActionTimer);
+  };
+  const isRowActionTarget = (el) => {
+    if (!el || !el.matches || !el.matches(".side, .quick")) return false;
+    const row = stakeInput.closest(".bet-row");
+    return !!row && el.closest(".bet-row") === row;
+  };
+
   const sides = h("div", { class: "sides", role: "group", "aria-label": `${u.name} bets on` },
     m.wrestlers.map((w) => h("button", {
       type: "button", class: `side${d.wrestler === w ? " on" : ""}`, style: corner(w),
       "aria-pressed": String(d.wrestler === w), "data-key": `side:${u.name}:${w}`, disabled: broke,
-      onclick: () => submit({ wrestler: w }),
+      onpointerdown: markRowAction,
+      onclick: () => {
+        clearRowAction();
+        const parsed = parseStake(stakeInput.value);
+        if (parsed.error) { flash(parsed.error, "error"); return; }
+        submit({ wrestler: w, amount: parsed.amount });
+      },
     }, w)));
 
   const stakeInput = h("input", {
     type: "text", inputmode: "numeric", class: "stake", placeholder: "Stake",
     "aria-label": `${u.name}'s stake`, "data-key": `stake:${u.name}`, disabled: broke,
     value: d.amount != null ? String(d.amount) : "",
-    onkeydown: (e) => { if (e.key === "Enter") { e.preventDefault(); e.target.blur(); } },
+    onkeydown: (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        clearRowAction();
+        commitStake(e.target.value);
+      }
+    },
     onchange: (e) => {
-      const raw = e.target.value.trim().replace(/[$,\s]/g, "");
-      if (!raw) { submit({ amount: null }); return; }
-      if (!/^[0-9]+$/.test(raw)) { flash("Please enter a whole number, e.g. 100!", "error"); return; }
-      submit({ amount: parseInt(raw, 10) });
+      if (rowAction || isRowActionTarget(document.activeElement)) return;
+      commitStake(e.target.value);
     },
   });
   const quick = [["quarter", "¼"], ["half", "½"], ["all_in", "All-in"]].map(([k, label]) => h("button", {
     type: "button", class: `quick${d.amount === u.stakes[k] && d.amount ? " on" : ""}`, disabled: broke,
     title: `${label === "All-in" ? "All in" : label}: ${bucks(u.stakes[k])}`, "data-key": `q:${u.name}:${k}`,
     "aria-label": `${u.name} stake ${k.replace("_", " ")}: ${u.stakes[k]}`,
-    onclick: () => submit({ amount: u.stakes[k] }),
+    onpointerdown: markRowAction,
+    onclick: () => {
+      clearRowAction();
+      submit({ amount: u.stakes[k] });
+    },
   }, label));
 
   return h("div", { class: `bet-row${placed ? " placed" : ""}` },
